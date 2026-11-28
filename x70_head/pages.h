@@ -144,7 +144,7 @@ nav a svg{display:block;margin:0 auto 2px;width:22px;height:22px;fill:none;strok
 <div class="ch3" id="fl3"><button data-f="0">Calm</button><button data-f="1">Balanced</button><button data-f="2">Lively</button></div>
 <details style="margin-top:12px"><summary><span style="font-size:13px;color:var(--dm)">Exact numbers</span></summary>
 <div class="f"><label>Top speed <b class="n" id="mv"></b></label><input id="max" type="range" min="10" max="300" step="5"><small>The ceiling for everything: joystick, presets and tracking.</small></div>
-<div class="f"><label>Joystick speed <b class="n" id="jv"></b></label><input id="jsc" type="range" min="0.05" max="1" step="0.05"><small>How fast the camera turns with the stick fully over.</small></div>
+<div class="f"><label>Joystick speed <b class="n" id="jv"></b></label><input id="jsc" type="range" min="0.05" max="1" step="0.05"><small>How fast the camera turns with the stick fully over. Precise / Normal / Fast on the Control tab set this too.</small></div>
 <div class="f"><label>Smoothness <b class="n" id="rv"></b></label><input id="ramp" type="range" min="0.2" max="3" step="0.1"><small>Higher = gentler starts and stops, slower to react.</small></div></details></div>
 <div class="c"><details><summary><span class="lb">Advanced calibration</span></summary>
 <div class="row" style="margin-top:12px"><button onclick="q('/set?invp=1')">Flip left / right</button><button onclick="q('/set?invt=1')">Flip up / down</button></div>
@@ -220,10 +220,12 @@ if(!set)sheet({t:'Save preset '+(n+1),p:'The camera will come back to exactly wh
 else sheet({t:pName(n),p:'Change the name here, then choose what to do.',v:S.pn[n]||'',ph:'Name',b:[['Rename','',function(v){q('/p?n='+n+'&name='+encodeURIComponent(v))}],['Replace with where the camera points now','pr',sv],['Delete this preset','',function(){q('/p?n='+n+'&clear=1')}]]})}
 // ---- recommended movement feel, worked out from the gears
 var FEEL=[['Calm',40,12,1.4],['Balanced',60,20,1.0],['Lively',90,35,0.6]];
-function feel(i){var f=FEEL[i],g=S.gp;if(!(g>0))return null;var rpm=Math.max(10,Math.min(300,Math.round(f[1]*g/6/5)*5)),top=rpm*6/g;return{max:rpm,jsc:Math.max(.05,Math.min(1,Math.round(f[2]/top*20)/20)),ramp:f[3]}}
-function feelNow(){for(var i=0;i<3;i++){var f=feel(i);if(f&&f.max==S.max&&Math.abs(f.jsc-S.jsc)<.03&&Math.abs(f.ramp-S.ramp)<.06)return i}return -1}
+// Movement feel owns the top speed and the smoothness. The joystick's own speed belongs to Precise / Normal / Fast
+// on the Control tab, so the two never overwrite each other.
+function feel(i){var f=FEEL[i],g=S.gp;if(!(g>0))return null;return{max:Math.max(10,Math.min(300,Math.round(f[1]*g/6/5)*5)),ramp:f[3]}}
+function feelNow(){for(var i=0;i<3;i++){var f=feel(i);if(f&&f.max==S.max&&Math.abs(f.ramp-S.ramp)<.06)return i}return -1}
 function feelSet(i){var f=feel(i);if(!f){ask('The gears are not known yet','The head needs them to work out speeds in degrees per second. The guided setup measures them in a minute.','Open guided setup',function(){wzOpen(2)});return}
-q('/set?max='+f.max+'&jsc='+f.jsc+'&ramp='+f.ramp+'&sd='+(S.sd|4))}
+q('/set?max='+f.max+'&ramp='+f.ramp+'&sd='+(S.sd|4))}
 [].forEach.call($('fl3').children,function(b){b.onclick=function(){feelSet(+b.dataset.f)}});
 [].forEach.call($('feel').children,function(b){b.onclick=function(){q('/set?jsc='+b.dataset.v)}});
 // ---- setup checklist
@@ -332,7 +334,7 @@ else wzSet('<span class="lb">Step 3 of 6 · Gears · '+nm+'</span><h2>Let the he
 '<button id="gA" class="pr bw" style="padding:22px;font-size:18px;margin-top:10px" onclick="wzAuto()">Start turning</button><div class="row" style="margin-top:8px"><button onclick="wzNudge(-1)">◂ back a little</button><button onclick="wzNudge(1)">a little more ▸</button></div><div class="rd" style="margin-top:14px"><span>motor turns so far <b class="n" id="gN">0.00</b></span></div><div class="tip" id="gT" hidden>The motor is not moving. If the head is at a travel limit, tap Start over, aim the other way and measure from there.</div>',
 '<button class="pr" onclick="wzGearDone()">Done, it has '+(ax?'tilted':'turned')+' '+m.g+'°</button><button class="gh" onclick="AU=0;X=Y=0;W.m.p0=null;wzDraw()">Start over</button>')}
 if(k=='feel'){var o='',cur=feelNow();if(!(s.gp>0)){wzSet('<span class="lb">Step 6 of 6 · Movement feel</span><h2>The gears are needed for this step.</h2><p>Without them the head cannot work out speeds in degrees per second. You can still set speeds by hand on the Setup tab.</p>','<button class="pr" onclick="W.i=2;W.s=0;W.m=null;wzDraw()">Go to gears</button>'+SK);return}
-FEEL.forEach(function(f,i){var v=feel(i);o+='<button class="opt'+(i==cur?' on':'')+'" onclick="feelSet('+i+');setTimeout(wzDraw,400)"><b>'+f[0]+(i==1?' · recommended':'')+'</b><small>'+['Slow, graceful moves for a seated sermon and a tight shot.','A natural pace for most services.','Quick moves for an active stage and a wide shot.'][i]+' Joystick up to '+(v.max*6/s.gp*v.jsc).toFixed(0)+'°/s, top speed '+(v.max*6/s.gp).toFixed(0)+'°/s.</small></button>'});
+FEEL.forEach(function(f,i){var v=feel(i);o+='<button class="opt'+(i==cur?' on':'')+'" onclick="feelSet('+i+');setTimeout(wzDraw,400)"><b>'+f[0]+(i==1?' · recommended':'')+'</b><small>'+['Slow, graceful moves for a seated sermon and a tight shot.','A natural pace for most services.','Quick moves for an active stage and a wide shot.'][i]+' Top speed '+(v.max*6/s.gp).toFixed(0)+'°/s, full speed after '+(v.ramp*2).toFixed(1)+' s.</small></button>'});
 wzSet('<span class="lb">Step 6 of 6 · Movement feel</span><h2>How should the camera move?</h2><p>Worked out for your gears. Pick one and try it on the stick; change it any time.</p>'+o+PAD,NX+(cur<0?'Keep my own numbers':'Finish')+'</button>')}
 if(k=='done'){var st=steps(s),n=st.filter(function(x){return x[2]}).length,l='';st.forEach(function(x){l+='<div class="hl '+(x[2]?'':'wn')+'"><span>'+x[0]+'<small>'+esc(x[1])+'</small></span></div>'});
 wzSet('<h2>'+(n==6?'The head is ready.':'Saved. '+(6-n)+' step'+(n==5?'':'s')+' still open.')+'</h2><p>'+(n==6?'It knows its directions, its centre, how far it may travel and how fast to move. Save a few presets next: aim, then tap an empty preset.':'You can finish the open ones any time from the Setup tab.')+'</p><div class="c" style="margin-top:8px">'+l+'</div>','<button class="pr" onclick="$(\'wzx\').onclick();go(\'control\')">Go to the controls</button>')}}
@@ -428,20 +430,21 @@ Password<input id="pw" type="password" autocomplete="off">
 var $=function(i){return document.getElementById(i)},H={},ws=null,rid=0,cb={},SRC='',FLT='',FS={},FPS=30,tm={};
 // key, label, min, max, step, unit, good-from, good-to, advice when below, advice when above, basic(1)/more(0)
 var P=[['head_top_pct','Head: distance from the top',5,60,1,' % of height',18,30,'head near the top edge','a lot of space above the head',0],
-['zone_w_pct','Rest zone: width',4,80,1,' % of width',15,30,'follows every small move','person can sit far off-centre',0],
-['zone_h_pct','Rest zone: height',4,80,1,' % of height',15,30,'bobs when the person nods','slow to follow up and down',0],
+['zone_w_pct','Tolerance box: width',4,80,1,' % of width',15,30,'follows every small move','person can sit far off-centre',0],
+['zone_h_pct','Tolerance box: height',4,80,1,' % of height',15,30,'bobs when the person nods','slow to follow up and down',0],
 ['zone_strength','Bringing the person back (0.6 gentle, 1 normal, 1.6 firm)',0.6,1.6,0.1,'',0.8,1.6,'gentle, a fast walker may get away','',0],
 ['zone_anticipation','When the person walks (0 wait, 1 travel with them)',0,1,0.1,'',0.6,1,'follows after the person has moved','',0],
 ['pursuit_s','Keep turning after the person walks out of the picture',0,5,0.5,' s',1,3,'stops at once when the person is lost','may turn away from where they stopped',0],
 ['search_b_pct','Search area: ignore the bottom (congregation)',0,80,1,' % of height',15,40,'people in the seats may be picked','a person low in the picture is missed',0],
 ['lock_hold','Automatic: wait for a lost person before picking another',1,60,1,' s',5,15,'may jump to someone else quickly','may follow nobody for a while',0],
+['lead_pct','Space in front of a walking person',0,15,1,' % of width',3,9,'always centred','person sits far back in the picture',0],
 ['head_left_pct','Head: distance from the left',20,80,1,' % of width',45,55,'person sits left','person sits right',0],
 ['search_t_pct','Search area: ignore the top',0,80,1,' % of height',0,10,'','tall people are missed',0],
 ['search_l_pct','Search area: ignore the left side',0,80,1,' % of width',0,15,'','person is lost on the left',0],
 ['search_r_pct','Search area: ignore the right side',0,80,1,' % of width',0,15,'','person is lost on the right',0]];
 var C=[['headroom','Head room (space above the head)',[['tight','Tight (closer shots)'],['normal','Normal'],['generous','Generous (wide shots)'],['custom','Custom (number below)']]],
 ['lead','Space in front of a walking person',[['off','None: always centred'],['some','A little'],['more','More'],['custom','Custom (number below)']]],
-['sensitivity','Sensitivity',[['low','Low: calm camera, ignores small movements'],['medium','Medium'],['high','High: follows small movements too'],['custom','Custom (numbers below)']]],
+['sensitivity','Tolerance box (yellow)',[['low','Large: calm camera, ignores small movements'],['medium','Medium'],['high','Small: follows small movements too'],['custom','My own size (numbers below)']]],
 ['zone_strength','Speed',[[0.6,'Gentle: slow, smooth catching up'],[1,'Normal'],[1.6,'Firm: for people who move fast']]],
 ['zone_anticipation','When the person walks',[[1,'Travel with them (like a camera operator)'],[0.6,'Travel with them, a little behind'],[0,'Only move once they are off-centre']]],
 ['scope','The camera may',[['pt','Turn and tilt'],['pan','Turn only (tilt stays where the joystick left it)']]],
@@ -500,24 +503,26 @@ function base(){var fov=+$('shot').value,s=+(H.tsc||0.2);return Math.max(25,Math
 function fmode(){$('fm').textContent=FS.follow_mode=='manual'?'Manual: staying on the person you locked.':'Automatic: following the biggest person in the search area.'}
 $('lk').onclick=function(){setv('follow_mode','manual');setv('lock_request',Date.now()%1000000000);fmode();os('Lock sent. The green box should now be on that person.')};
 $('au2').onclick=function(){setv('follow_mode','auto');fmode()};
+var TAB={headroom:{head_top_pct:{tight:18,normal:25,generous:32}},lead:{lead_pct:{off:0,some:5,more:9}},sensitivity:{zone_w_pct:{high:12,medium:20,low:32},zone_h_pct:{high:12,medium:20,low:28}},seats:{search_b_pct:{none:0,low:15,medium:28,high:40}}};
+function pairOf(k){for(var c in TAB)if(TAB[c][k])return c;return null}
 function setv(k,v){FS[k]=v;clearTimeout(tm[k]);tm[k]=setTimeout(function(){var o={};o[k]=v;req('SetSourceFilterSettings',{sourceName:SRC,filterName:FLT,filterSettings:o,overlay:true}).catch(function(e){os('OBS error: '+e)})},120)}
 function build(){os('Connected: filter "'+FLT+'" on "'+SRC+'", OBS at '+FPS.toFixed(0)+' fps.');$('ob').hidden=false;var h=['',''];
 P.forEach(function(p){var g=good(p);h[p[10]?0:1]+='<label>'+p[1]+' <b id="v_'+p[0]+'"></b></label><input type="range" id="s_'+p[0]+'" min="'+p[2]+'" max="'+p[3]+'" step="'+p[4]+'"><small id="n_'+p[0]+'"></small>'});$('sl').innerHTML=h[0];$('sl2').innerHTML=h[1];
-P.forEach(function(p){var e=$('s_'+p[0]);e.oninput=function(){var v=+e.value;show1(p,v);setv(p[0],v)}});paint()}
+P.forEach(function(p){var e=$('s_'+p[0]);e.oninput=function(){var v=+e.value,c=pairOf(p[0]);show1(p,v);if(c&&FS[c]!='custom'){setv(c,'custom');var el=$('c_'+c);if(el)el.value='custom'}setv(p[0],v)}});paint()}
 function show1(p,v){var g=good(p);$('v_'+p[0]).innerHTML=fmt(p,v)+note(p,v);$('n_'+p[0]).textContent='Good: '+fmt(p,g[0])+' to '+fmt(p,g[1])}
 function nudge(k,d){var p=P.filter(function(x){return x[0]==k})[0],v=Math.max(p[2],Math.min(p[3],(+FS[k]||0)+d));setv(k,v);$('s_'+k).value=v;show1(p,v)}
 function buildC(){var h='';C.forEach(function(c){h+='<label>'+c[1]+'</label><select id="c_'+c[0]+'">'+c[2].map(function(o){return '<option value="'+o[0]+'">'+o[1]+'</option>'}).join('')+'</select>'});$('ch').innerHTML=h;
-C.forEach(function(c){$('c_'+c[0]).onchange=function(){var v=this.value;setv(c[0],typeof c[2][0][0]=='number'?+v:v)}})}
+C.forEach(function(c){$('c_'+c[0]).onchange=function(){var v=this.value,t=TAB[c[0]];setv(c[0],typeof c[2][0][0]=='number'?+v:v);if(t&&v!='custom'){for(var k in t){FS[k]=t[k][v];var p=P.filter(function(x){return x[0]==k})[0];if(p&&$('s_'+k)){$('s_'+k).value=FS[k];show1(p,FS[k])}}}}})}
 function paintC(){C.forEach(function(c){var e=$('c_'+c[0]);if(e&&FS[c[0]]!==undefined)e.value=FS[c[0]]})}
 $('shot').onchange=function(){KP=base();if(SRC)paint()};
 function paint(){fmode();if(!$('c_headroom'))buildC();paintC();KP=base();P.forEach(function(p){var v=FS[p[0]];if(v===undefined)v=0;$('s_'+p[0]).value=v;show1(p,+v)});
 $('en').textContent=FS._en?'Plugin tracking is ON (tap to switch off)':'Plugin tracking is OFF (tap to switch on)';$('en').className=FS._en?'on':'sv';
-$('ix').textContent='Reverse pan direction: '+(FS.invert_x?'ON':'off');$('iy').textContent='Reverse tilt direction: '+(FS.invert_y?'ON':'off')}
+$('ix').textContent='Other cameras only: reverse pan: '+(FS.invert_x?'ON':'off');$('iy').textContent='Other cameras only: reverse tilt: '+(FS.invert_y?'ON':'off')}
 $('en').onclick=function(){var v=!FS._en;req('SetSourceFilterEnabled',{sourceName:SRC,filterName:FLT,filterEnabled:v}).then(function(){FS._en=v;paint()},function(e){os('OBS error: '+e)})};
 $('ix').onclick=function(){setv('invert_x',!FS.invert_x);paint()};$('iy').onclick=function(){setv('invert_y',!FS.invert_y);paint()};
 // Start values: loop gain about 1 per second for the chosen shot width, the OBS frame rate and the head's speed scale.
 function rec(){
-var v={zone_mode:true,headroom:'normal',lead:'some',sensitivity:'medium',zone_strength:1,zone_anticipation:1,scope:'pt',pursuit_s:2,lock_hold:10,person_model:'tiny',detector_engine:2};
+var v={zone_mode:true,headroom:'normal',head_top_pct:25,lead:'some',lead_pct:5,sensitivity:'medium',zone_w_pct:20,zone_h_pct:20,zone_strength:1,zone_anticipation:1,scope:'pt',pursuit_s:2,lock_hold:10,person_model:'tiny',detector_engine:2,pose:true,invert_x:false,invert_y:false};
 Object.assign(FS,v);req('SetSourceFilterSettings',{sourceName:SRC,filterName:FLT,filterSettings:v,overlay:true}).then(function(){paint();os('Recommended settings loaded. The search area was left as it is.')},function(e){os('OBS error: '+e)})}
 $('rec').onclick=rec;$('go').onclick=connect;
 try{var sv=JSON.parse(localStorage.getItem('x70obs')||'null');if(sv){$('ip').value=sv.ip;$('port').value=sv.port;$('pw').value=sv.pw}}catch(e){}
