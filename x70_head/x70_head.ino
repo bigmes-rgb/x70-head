@@ -421,6 +421,20 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
                      (uint8_t)((b >> 12) & 15), (uint8_t)((b >> 8) & 15), (uint8_t)((b >> 4) & 15), (uint8_t)(b & 15), 0xFF};
       memcpy(out, r, sizeof r); return sizeof r;
     }
+    // X70 head only: is each axis doing what the tracker asks? 8x 09 7E 01 FF -> 90 50 0p 0t FF, per axis:
+    // 0 = obeys, 1 = tracking blocked (joystick box switch or page), 2 = joystick in hand, 3 = at a limit,
+    // 4 = motors off or no motor, 5 = going to a preset. The tracker pauses its learning while it is not obeyed.
+    if (n >= 5 && p[2] == 0x7E && p[3] == 0x01) {
+      uint32_t now = millis();
+      uint8_t st[2];
+      for (int ai = 0; ai < 2; ai++) {
+        const Axis &x = ai ? tilt : pan;
+        int w = whyCode[ai];
+        st[ai] = (!x.st || !motorsOn) ? 4 : !trackingOn ? 1 : (int32_t)(manualUntil - now) > 0 ? 2
+               : (w == WHY_LIMIT_HI || w == WHY_LIMIT_LO) ? 3 : w == WHY_PRESET ? 5 : 0;
+      }
+      uint8_t r[] = {0x90, 0x50, st[0], st[1], 0xFF}; memcpy(out, r, sizeof r); return sizeof r;
+    }
     if (n >= 5 && p[2] == 0x04 && p[3] == 0x47) { const uint8_t r[] = {0x90, 0x50, 0, 0, 0, 0, 0xFF}; memcpy(out, r, sizeof r); return sizeof r; }   // zoom position
     if (n >= 5 && p[2] == 0x04 && p[3] == 0x00) { const uint8_t r[] = {0x90, 0x50, 0x02, 0xFF}; memcpy(out, r, sizeof r); return sizeof r; }         // power: on
     if (n >= 5 && p[2] == 0x00 && p[3] == 0x02) { const uint8_t r[] = {0x90, 0x50, 0x00, 0x01, 0x58, 0x70, 0x02, 0x00, 0x02, 0xFF};   /* model 5870 = X70 head that takes exact speeds (06 7E) */ memcpy(out, r, sizeof r); return sizeof r; }
