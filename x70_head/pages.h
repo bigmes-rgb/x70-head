@@ -448,7 +448,7 @@ var P=[['head_top_pct','Head: distance from the top',5,60,1,' % of height',18,30
 ['search_l_pct','Search area: ignore the left side',0,80,1,' % of width',0,15,'','person is lost on the left',0],
 ['search_r_pct','Search area: ignore the right side',0,80,1,' % of width',0,15,'','person is lost on the right',0]];
 var C=[['x70_feel','Feel',[['calm','Calm: waits longer, moves gently'],['normal','Normal'],['lively','Lively: follows sooner and quicker']]],
-['x70_tilt','Tilt',[['calm','Calm: keeps the head room, ignores nods and bows'],['locked','Locked: moves only to keep the head in the picture']]],
+['x70_tilt','Tilt',[['calm','Calm: keeps the head room, ignores nods and bows'],['locked','Locked: moves only to keep the head in the picture'],['off','Off: stays where the joystick left it']]],
 ['x70_feed','The tracker sees',[['program','The switcher program (holds while the X70 is off air)'],['x70','The X70 itself (its own capture)']]],
 ['headroom','Head room (space above the head)',[['tight','Tight (closer shots)'],['normal','Normal'],['generous','Generous (wide shots)'],['custom','Custom (number below)']]],
 ['lead','Space in front of a walking person',[['off','None: always centred'],['some','A little'],['more','More'],['custom','Custom (number below)']]],
@@ -460,6 +460,9 @@ var C=[['x70_feel','Feel',[['calm','Calm: waits longer, moves gently'],['normal'
 ['seats','Seats in the bottom of the picture',[['none','None in view'],['low','A few heads'],['medium','Front rows'],['high','Many rows'],['custom','Custom (number below)']]],
 ['lock_hold','Automatic: if the person is lost',[[5,'Wait 5 seconds, then follow somebody else'],[10,'Wait 10 seconds'],[30,'Wait 30 seconds']]]];
 var KP=56;
+// A plugin that knows this head (its settings have x70_feel) works these out itself from the feel, tilt and calibration: hide them.
+var OLD=['zone_strength','zone_anticipation','scope','pursuit_s'];
+function legacy(){var v2=FS.x70_feel!==undefined;OLD.forEach(function(k){['w_s_','w_c_'].forEach(function(w){var e=$(w+k);if(e)e.hidden=v2})});var e=$('w_c_x70_feel');if(e)['x70_feel','x70_tilt','x70_feed'].forEach(function(k){var f=$('w_c_'+k);if(f)f.hidden=!v2})}
 function q(u){return fetch(u).then(function(r){return r.json()}).then(head).catch(function(){})}
 function head(s){H=s;var w='';if(!(s.gp>0)||!(s.gt>0))w='Gear ratios are not set on the head page, so tracking speeds are not calibrated. ';
 if(!s.trk)w+='Tracking is blocked (CW/CCW button is out). ';if(s.dpw)w+='The device password is still the default: change it on the head page (System, Wi-Fi). ';$('hw').textContent=w;
@@ -517,11 +520,11 @@ var TAB={headroom:{head_top_pct:{tight:18,normal:25,generous:32}},lead:{lead_pct
 function pairOf(k){for(var c in TAB)if(TAB[c][k])return c;return null}
 function setv(k,v){FS[k]=v;clearTimeout(tm[k]);tm[k]=setTimeout(function(){var o={};o[k]=v;req('SetSourceFilterSettings',{sourceName:SRC,filterName:FLT,filterSettings:o,overlay:true}).catch(function(e){os('OBS error: '+e)})},120)}
 function build(){os('Connected: filter "'+FLT+'" on "'+SRC+'", OBS at '+FPS.toFixed(0)+' fps.');$('ob').hidden=false;var h=['',''];
-P.forEach(function(p){var g=good(p);h[p[10]?0:1]+='<label>'+p[1]+' <b id="v_'+p[0]+'"></b></label><input type="range" id="s_'+p[0]+'" min="'+p[2]+'" max="'+p[3]+'" step="'+p[4]+'"><small id="n_'+p[0]+'"></small>'});$('sl').innerHTML=h[0];$('sl2').innerHTML=h[1];
-P.forEach(function(p){var e=$('s_'+p[0]);e.oninput=function(){var v=+e.value,c=pairOf(p[0]);show1(p,v);if(c&&FS[c]!='custom'){setv(c,'custom');var el=$('c_'+c);if(el)el.value='custom'}setv(p[0],v)}});paint()}
+P.forEach(function(p){var g=good(p);h[p[10]?0:1]+='<div id="w_s_'+p[0]+'"><label>'+p[1]+' <b id="v_'+p[0]+'"></b></label><input type="range" id="s_'+p[0]+'" min="'+p[2]+'" max="'+p[3]+'" step="'+p[4]+'"><small id="n_'+p[0]+'"></small></div>'});$('sl').innerHTML=h[0];$('sl2').innerHTML=h[1];
+P.forEach(function(p){var e=$('s_'+p[0]);e.oninput=function(){var v=+e.value,c=pairOf(p[0]);show1(p,v);if(c&&FS[c]!='custom'){setv(c,'custom');var el=$('c_'+c);if(el)el.value='custom'}setv(p[0],v)}});paint();legacy()}
 function show1(p,v){var g=good(p);$('v_'+p[0]).innerHTML=fmt(p,v)+note(p,v);$('n_'+p[0]).textContent='Good: '+fmt(p,g[0])+' to '+fmt(p,g[1])}
 function nudge(k,d){var p=P.filter(function(x){return x[0]==k})[0],v=Math.max(p[2],Math.min(p[3],(+FS[k]||0)+d));setv(k,v);$('s_'+k).value=v;show1(p,v)}
-function buildC(){var h='';C.forEach(function(c){h+='<label>'+c[1]+'</label><select id="c_'+c[0]+'">'+c[2].map(function(o){return '<option value="'+o[0]+'">'+o[1]+'</option>'}).join('')+'</select>'});$('ch').innerHTML=h;
+function buildC(){var h='';C.forEach(function(c){h+='<div id="w_c_'+c[0]+'"><label>'+c[1]+'</label><select id="c_'+c[0]+'">'+c[2].map(function(o){return '<option value="'+o[0]+'">'+o[1]+'</option>'}).join('')+'</select></div>'});$('ch').innerHTML=h;
 C.forEach(function(c){$('c_'+c[0]).onchange=function(){var v=this.value,t=TAB[c[0]];setv(c[0],typeof c[2][0][0]=='number'?+v:v);if(t&&v!='custom'){for(var k in t){FS[k]=t[k][v];var p=P.filter(function(x){return x[0]==k})[0];if(p&&$('s_'+k)){$('s_'+k).value=FS[k];show1(p,FS[k])}}}}})}
 function paintC(){C.forEach(function(c){var e=$('c_'+c[0]);if(e&&FS[c[0]]!==undefined)e.value=FS[c[0]]});if(FS.x70_cal_msg!==undefined)$('calm').textContent=FS.x70_cal_msg}
 $('shot').onchange=function(){KP=base();if(SRC)paint()};
@@ -532,7 +535,7 @@ $('en').onclick=function(){var v=!FS._en;req('SetSourceFilterEnabled',{sourceNam
 $('ix').onclick=function(){setv('invert_x',!FS.invert_x);paint()};$('iy').onclick=function(){setv('invert_y',!FS.invert_y);paint()};
 // Start values: loop gain about 1 per second for the chosen shot width, the OBS frame rate and the head's speed scale.
 function rec(){
-var v={zone_mode:true,headroom:'normal',head_top_pct:25,lead:'some',lead_pct:5,sensitivity:'medium',zone_w_pct:20,zone_h_pct:20,zone_strength:1,zone_anticipation:1,scope:'pt',pursuit_s:2,lock_hold:10,person_model:'tiny',detector_engine:2,pose:true,invert_x:false,invert_y:false};
+var v={x70_feel:'normal',x70_tilt:'calm',x70_session_log:true,zone_mode:true,headroom:'normal',head_top_pct:25,lead:'some',lead_pct:5,sensitivity:'medium',zone_w_pct:20,zone_h_pct:20,zone_strength:1,zone_anticipation:1,scope:'pt',pursuit_s:2,lock_hold:10,person_model:'tiny',detector_engine:2,pose:true,invert_x:false,invert_y:false};
 Object.assign(FS,v);req('SetSourceFilterSettings',{sourceName:SRC,filterName:FLT,filterSettings:v,overlay:true}).then(function(){paint();os('Recommended settings loaded. The search area was left as it is.')},function(e){os('OBS error: '+e)})}
 $('rec').onclick=rec;$('go').onclick=connect;
 try{var sv=JSON.parse(localStorage.getItem('x70obs')||'null');if(sv){$('ip').value=sv.ip;$('port').value=sv.port;$('pw').value=sv.pw}}catch(e){}

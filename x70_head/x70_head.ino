@@ -122,6 +122,7 @@ uint32_t viscaLastMs = 0;  // last pan/tilt command from OBS
 // moves. Defaults until the tracker says otherwise.
 float trkAcc = 8.0f, trkDec = 14.0f, trkJerk = 60.0f;   // deg/s^2, deg/s^2, deg/s^3
 uint32_t v2Count = 0;                                  // protocol 2 commands received (diagnostics)
+uint32_t v2Reports = 0, v2Deadman = 0, v2GapMax = 0, v2PrevMs = 0;   // reports sent, stops for silence, longest gap while driving
 // Camera speed in degrees per second for each VISCA speed number, as the Face Tracker plugin assumes it (Sony table).
 const float SONY_PAN[25]  = {0, 0.875f, 1.55f, 2.075f, 2.4f, 2.6f, 2.8f, 3.0f, 3.2f, 3.45f, 3.875f, 4.7f, 6.375f, 9.75f, 14.5f, 19.5f, 25.25f, 31.75f, 38.25f, 46.5f, 59.0f, 74.0f, 89.0f, 104.5f, 120.0f};
 const float SONY_TILT[19] = {0, 0.875f, 1.55f, 2.075f, 3.225f, 4.75f, 6.175f, 8.0f, 10.0f, 12.25f, 15.0f, 18.5f, 23.5f, 30.5f, 39.0f, 48.5f, 58.75f, 69.25f, 80.0f};
@@ -330,7 +331,7 @@ void motionTick(float dt) {
   }
   bool manual = (int32_t)(manualUntil - now) > 0;
   if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && now - viscaLastMs > VISCA_DEADMAN_MS) pan.viscaCmd = tilt.viscaCmd = 0;
-  if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && (pan.v2 || tilt.v2) && now - viscaLastMs > V2_DEADMAN_MS) pan.viscaCmd = tilt.viscaCmd = 0;
+  if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && (pan.v2 || tilt.v2) && now - viscaLastMs > V2_DEADMAN_MS) { pan.viscaCmd = tilt.viscaCmd = 0; v2Deadman++; ev("protocol 2: no command for 0.6 s, easing to a stop"); }
   for (Axis *xp : AX) {
     Axis &x = *xp;
     const int ai = xp == &tilt ? 1 : 0;
@@ -441,6 +442,8 @@ void v2Speeds(const uint8_t *q) {
   int16_t pv = (int16_t)(uint16_t)((q[0] & 15) << 12 | (q[1] & 15) << 8 | (q[2] & 15) << 4 | (q[3] & 15));
   int16_t tv = (int16_t)(uint16_t)((q[4] & 15) << 12 | (q[5] & 15) << 8 | (q[6] & 15) << 4 | (q[7] & 15));
   viscaLastMs = millis(); v2Count++;
+  if (v2PrevMs != 0 && viscaLastMs - v2PrevMs < 5000 && viscaLastMs - v2PrevMs > v2GapMax) v2GapMax = viscaLastMs - v2PrevMs;   // longer = not driving
+  v2PrevMs = viscaLastMs;
   const float kp = pan.gear > 0 ? pan.gear * STEPS_PER_TURN / 360.0f : 0, kt = tilt.gear > 0 ? tilt.gear * STEPS_PER_TURN / 360.0f : 0;
   pan.viscaCmd = pv * 0.01f * kp;                                           // gears not known yet: 0, the tracker sees the flag
   tilt.viscaCmd = tv * 0.01f * kt;
@@ -485,7 +488,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
     if (n >= 13 && p[2] == 0x7E && p[3] == 0x03) { v2Speeds(p + 4); }
     if (n >= 5 && p[2] == 0x7E && (p[3] == 0x02 || (p[3] == 0x03 && n >= 13))) {
       uint32_t now = millis();
-      int i = 0;
+      int i = 0; v2Reports++;
       auto put = [&](uint32_t v, int halves) { for (int s = 4 * (halves - 1); s >= 0; s -= 4) out[i++] = (uint8_t)((v >> s) & 15); };
       out[i++] = 0x90; out[i++] = 0x50;
       int32_t a[2]; int16_t v[2]; uint8_t st[2];
@@ -832,7 +835,7 @@ void webSetup() {
   });
   web.on("/diag", []() {                                // everything about why the head is or is not moving, as text to copy
     static const char *WHY[] = {"idle (no command)", "moving", "no stepper", "REFUSED: motors off", "driving to a preset / map point", "REFUSED: at the motor's HIGH limit", "REFUSED: at the motor's LOW limit", "starting / stopping"};
-    String t; t.reserve(2300); char l[260]; uint32_t now = millis();
+    String t; t.reserve(2600); char l[300]; uint32_t now = millis();
     snprintf(l, sizeof l, "X70 head build %d, up %lu s. motors %s, tracking %s, manual hold %ld ms, OBS %s, top %d RPM, slow cap %d RPM\n", FW_BUILD, now / 1000, motorsOn ? "ON" : "OFF", trackingOn ? "allowed" : "blocked", (long)(int32_t)(manualUntil - now), obsUp ? "connected" : "not connected", (int)maxRpm, (int)SLOW_CAP_RPM); t += l;
     for (int i = 0; i < 2; i++) {
       Axis &x = *AX[i];
@@ -842,6 +845,7 @@ void webSetup() {
     }
     snprintf(l, sizeof l, "sticks: page pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets), box pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets)\n", stickCmd[0][0], stickCmd[0][1], stickMs[0] ? (long)(now - stickMs[0]) : -1L, (unsigned long)stickCount[0], stickCmd[1][0], stickCmd[1][1], stickMs[1] ? (long)(now - stickMs[1]) : -1L, (unsigned long)stickCount[1]); t += l;
     snprintf(l, sizeof l, "movement task, longest ever per part: lock wait %lu ms, movement %lu ms, OBS link %lu ms, joystick link %lu ms. OBS replies not sent %lu, stuck OBS connections closed %lu\n", (unsigned long)secMax[0], (unsigned long)secMax[1], (unsigned long)secMax[2], (unsigned long)secMax[3], (unsigned long)obsDropped, (unsigned long)obsKicked); t += l;
+    snprintf(l, sizeof l, "protocol 2 (degrees per second): %s, speed commands %lu, angle reports %lu, stops for 0.6 s of silence %lu, longest gap between commands %lu ms; profile: speed-up %.1f deg/s2, braking %.1f deg/s2, jerk %.0f deg/s3\n", (pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000) ? "driving" : "not driving", (unsigned long)v2Count, (unsigned long)v2Reports, (unsigned long)v2Deadman, (unsigned long)v2GapMax, trkAcc, trkDec, trkJerk); t += l;
     snprintf(l, sizeof l, "Wi-Fi %d dBm, free memory %d KB, longest pause: movement task %lu ms, web side %lu ms, page requests %lu\nlast requests (seconds since power-up):\n", (int)WiFi.RSSI(), (int)(ESP.getFreeHeap() / 1024), (unsigned long)ctlMaxMs, (unsigned long)loopMaxMs, (unsigned long)httpCount); t += l;
     for (int i = 0; i < 10; i++) { const char *r = reqLog[(reqHead + i) % 10]; if (r[0]) { t += "  "; t += r; t += '\n'; } }
     web.sendHeader("Cache-Control", "no-store"); web.send(200, "text/plain", t);
