@@ -264,7 +264,11 @@ void loop() {
   if (wifi && now - lastBeat > 2000) { lastBeat = now; char m[24]; snprintf(m, sizeof m, "H,%d,%d", FW_BUILD, trkWanted ? 1 : 0); sendToHead(m); }   // "I'm here, build N, tracking switch"
   if (cmdUdp.parsePacket() > 0) {
     char b[360]; int n = cmdUdp.read((uint8_t *)b, sizeof b - 1); b[n > 0 ? n : 0] = 0;
-    if (b[0] == 'U' && b[1] == 0) updateRequested = true;
+    // Orders that change the box (update, Wi-Fi details, stick directions) are taken only from the head it works with,
+    // once that head is known: any other device on the church network is ignored.
+    const bool fromHead = !headKnown() || cmdUdp.remoteIP() == headIP;
+    if (!fromHead && b[0] != 'A') { /* not our head: ignore */ }
+    else if (b[0] == 'U' && b[1] == 0) updateRequested = true;
     else if (b[0] == 'W' && b[1] == '\t' && wifiRestartAt == 0) {             // the head passes on its Wi-Fi details and device password
       String f[5]; int k = 0; for (char *q = b + 2; *q && k < 5; q++) { if (*q == '\t') k++; else f[k] += *q; }
       if (k == 4 && f[0].length()) {

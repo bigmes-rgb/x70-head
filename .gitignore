@@ -1,0 +1,4 @@
+# Arduino build output (arduino-cli compile writes it next to the sketch)
+x70_head/build/
+x70_joystick/build/
+build/

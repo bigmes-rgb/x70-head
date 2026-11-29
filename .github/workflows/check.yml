@@ -1,0 +1,32 @@
+name: Check firmware (no release)
+# Compiles the head and the joystick box on every branch and pull request, so a change is known to build before it
+# reaches main (where "Build firmware" publishes a release the heads install).
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Cache Arduino cores and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-v1
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install TMCStepper FastAccelStepper
+      - name: The motion profile is the plugin's (same algorithm)
+        run: |
+          grep -q "COPY of obs-face-tracker/src/x70-motion-profile.hpp" x70_head/x70_motion_profile.h
+      - name: Compile head
+        run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --warnings default x70_head
+      - name: Compile joystick box
+        run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --warnings default x70_joystick
