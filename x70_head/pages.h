@@ -495,7 +495,6 @@ var P=[['head_top_pct','Head: distance from the top',5,60,1,' % of height',18,30
 ['search_r_pct','Search area: ignore the right side',0,80,1,' % of width',0,15,'','person is lost on the right',0]];
 var C=[['x70_feel','Feel',[['calm','Calm: waits longer, moves gently'],['normal','Normal'],['lively','Lively: follows sooner and quicker']]],
 ['x70_tilt','Tilt',[['calm','Calm: keeps the head room, ignores nods and bows'],['locked','Locked: moves only to keep the head in the picture'],['off','Off: stays where the joystick left it']]],
-['x70_feed','The tracker sees',[['program','The switcher program (holds while the X70 is off air)'],['x70','The X70 itself (its own capture)']]],
 ['headroom','Head room (space above the head)',[['tight','Tight (closer shots)'],['normal','Normal'],['generous','Generous (wide shots)'],['custom','Custom (number below)']]],
 ['lead','Space in front of a walking person',[['off','None: always centred'],['some','A little'],['more','More'],['custom','Custom (number below)']]],
 ['sensitivity','Tolerance box (yellow)',[['low','Large: calm camera, ignores small movements'],['medium','Medium'],['high','Small: follows small movements too'],['custom','My own size (numbers below)']]],
@@ -508,7 +507,7 @@ var C=[['x70_feel','Feel',[['calm','Calm: waits longer, moves gently'],['normal'
 var KP=56;
 // A plugin that knows this head (its settings have x70_feel) works these out itself from the feel, tilt and calibration: hide them.
 var OLD=['zone_strength','zone_anticipation','scope','pursuit_s'];
-function legacy(){var v2=FS.x70_feel!==undefined;OLD.forEach(function(k){['w_s_','w_c_'].forEach(function(w){var e=$(w+k);if(e)e.hidden=v2})});var e=$('w_c_x70_feel');if(e)['x70_feel','x70_tilt','x70_feed'].forEach(function(k){var f=$('w_c_'+k);if(f)f.hidden=!v2})}
+function legacy(){var v2=FS.x70_feel!==undefined;OLD.forEach(function(k){['w_s_','w_c_'].forEach(function(w){var e=$(w+k);if(e)e.hidden=v2})});var e=$('w_c_x70_feel');if(e)['x70_feel','x70_tilt'].forEach(function(k){var f=$('w_c_'+k);if(f)f.hidden=!v2})}
 function q(u){return fetch(u).then(function(r){return r.json()}).then(head).catch(function(){})}
 // The tracker's status, sent by the OBS plugin (8x 01 7E 04) and passed on in /s as ts. The same words as the plugin's
 // src/x70-status.cpp, keyed by the same numbers: keep the two in step. Returns null when there is none, or it is old.
