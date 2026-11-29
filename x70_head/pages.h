@@ -253,7 +253,7 @@ var H=s.ust>0?['Updating…','']:!s.on?['Motors are off','b']:mv==1?['You are dr
 $('hero').textContent=H[0];$('hero').className=H[1];
 $('sub').innerHTML='<span class="n">Pan '+pos(0,s.pt)+' · Tilt '+pos(1,s.tt)+'</span>'+(mv==3?' · OBS is sending moves, ignored':s.trk&&s.obs&&mv==0?' · tracking is standing by':'');
 $('cO').className='pi '+(s.obs?'ok':'');$('cJ').className='pi '+(s.jon?'ok':'');$('cW').className='pi '+(s.rssi>=-70?'ok':'wn');
-var a='';if(!s.dp||!s.dt)a+='<button class="a r" onclick="go(\'system\')"><span>'+(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver'+(s.dp||s.dt?' is':'s are')+' not answering.</span><em>Details</em></button>';
+var a='';if(s.dpw)a+='<button class="a r" onclick="go(\'system\')"><span>The device password is still the default, which is published on the internet. Change it under System, Wi-Fi.</span><em>Change</em></button>';if(!s.dp||!s.dt)a+='<button class="a r" onclick="go(\'system\')"><span>'+(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver'+(s.dp||s.dt?' is':'s are')+' not answering.</span><em>Details</em></button>';
 if(s.lat>s.fw&&s.fw>0)a+='<button class="a" onclick="go(\'system\')"><span>Build '+s.lat+' is ready to install.</span><em>Update</em></button>';
 if($('al').dataset.h!=a){$('al').innerHTML=a;$('al').dataset.h=a}
 mapDraw(s);
@@ -400,10 +400,11 @@ input[type=text],input[type=password],input[type=number],select{width:100%;box-s
 <h3>Head (changes apply at once)</h3>
 <small id="adr"></small><div id="hw" class="warn"></div>
 <button id="trk"></button>
-<label>Gentleness of tracking moves <b id="v_tsc"></b></label><input id="tsc" type="range" min="0.05" max="1" step="0.05">
-<small>Left = slower, finer moves. Right = faster, coarser. Good: 0.15 to 0.30. The joystick is not affected.</small>
+<div id="old"><label>Gentleness of tracking moves <b id="v_tsc"></b></label><input id="tsc" type="range" min="0.05" max="1" step="0.05">
+<small>Only for the older tracker (before the Dec 2026 plugin). Left = slower, finer moves. Right = faster, coarser. Good: 0.15 to 0.30.</small>
 <label>Soft start and stop <b id="v_tramp"></b></label><input id="tramp" type="range" min="0.2" max="2" step="0.1">
-<small>How long a tracking move takes to speed up and slow down. Good: 0.4 to 0.8 s. Longer looks smoother but reacts later.</small>
+<small>Only for the older tracker. Good: 0.2 s with plugin build 40 (the tracker eases its own commands).</small></div>
+<small id="new"></small>
 <h3>OBS Face Tracker PTZ (live)</h3>
 <div id="cn">
 <small>In OBS: Tools &rarr; WebSocket Server Settings &rarr; enable, and copy the password. Stored only in this browser.</small>
@@ -417,6 +418,10 @@ Password<input id="pw" type="password" autocomplete="off">
 <h3>1. Start here</h3>
 <select id="shot" hidden><option value="11" selected>Full-body shot</option></select>
 <button id="rec">Load the recommended settings</button>
+<h3>Camera calibration (needs the Dec 2026 plugin and head)</h3>
+<button id="cal">Calibrate the camera (moves a few degrees and back, about 10 s)</button>
+<small>Once after installing, and again after moving the camera or changing the zoom a lot. Do it with the X70 on air and the stage behind the speaker in view.</small>
+<div id="calm" class="ok"></div>
 <h3>Who to follow</h3>
 <button id="lk" class="on">LOCK on the person at the yellow cross</button>
 <small>Aim the camera with the joystick so the person is on the yellow cross, then tap. The camera stays with that person and never picks anybody else by itself.</small>
@@ -442,7 +447,10 @@ var P=[['head_top_pct','Head: distance from the top',5,60,1,' % of height',18,30
 ['search_t_pct','Search area: ignore the top',0,80,1,' % of height',0,10,'','tall people are missed',0],
 ['search_l_pct','Search area: ignore the left side',0,80,1,' % of width',0,15,'','person is lost on the left',0],
 ['search_r_pct','Search area: ignore the right side',0,80,1,' % of width',0,15,'','person is lost on the right',0]];
-var C=[['headroom','Head room (space above the head)',[['tight','Tight (closer shots)'],['normal','Normal'],['generous','Generous (wide shots)'],['custom','Custom (number below)']]],
+var C=[['x70_feel','Feel',[['calm','Calm: waits longer, moves gently'],['normal','Normal'],['lively','Lively: follows sooner and quicker']]],
+['x70_tilt','Tilt',[['calm','Calm: keeps the head room, ignores nods and bows'],['locked','Locked: moves only to keep the head in the picture']]],
+['x70_feed','The tracker sees',[['program','The switcher program (holds while the X70 is off air)'],['x70','The X70 itself (its own capture)']]],
+['headroom','Head room (space above the head)',[['tight','Tight (closer shots)'],['normal','Normal'],['generous','Generous (wide shots)'],['custom','Custom (number below)']]],
 ['lead','Space in front of a walking person',[['off','None: always centred'],['some','A little'],['more','More'],['custom','Custom (number below)']]],
 ['sensitivity','Tolerance box (yellow)',[['low','Large: calm camera, ignores small movements'],['medium','Medium'],['high','Small: follows small movements too'],['custom','My own size (numbers below)']]],
 ['zone_strength','Speed',[[0.6,'Gentle: slow, smooth catching up'],[1,'Normal'],[1.6,'Firm: for people who move fast']]],
@@ -454,7 +462,8 @@ var C=[['headroom','Head room (space above the head)',[['tight','Tight (closer s
 var KP=56;
 function q(u){return fetch(u).then(function(r){return r.json()}).then(head).catch(function(){})}
 function head(s){H=s;var w='';if(!(s.gp>0)||!(s.gt>0))w='Gear ratios are not set on the head page, so tracking speeds are not calibrated. ';
-if(!s.trk)w+='Tracking is blocked (CW/CCW button is out). ';$('hw').textContent=w;$('adr').textContent='Head '+(s.ip||'?')+'   Joystick '+(s.jip||'not seen');
+if(!s.trk)w+='Tracking is blocked (CW/CCW button is out). ';if(s.dpw)w+='The device password is still the default: change it on the head page (System, Wi-Fi). ';$('hw').textContent=w;
+$('old').hidden=!!s.v2;$('new').textContent=s.v2?'The tracker sets the movement itself: feel, speed and smoothness are chosen below, in one place.':'';$('adr').textContent='Head '+(s.ip||'?')+'   Joystick '+(s.jip||'not seen');
 if(document.activeElement!=$('tsc'))$('tsc').value=s.tsc;$('v_tsc').textContent=(+s.tsc).toFixed(2)+' x';
 if(document.activeElement!=$('tramp'))$('tramp').value=s.tramp;$('v_tramp').textContent=(+s.tramp).toFixed(1)+' s';
 $('trk').textContent=s.trk?'Face tracking allowed (tap to block)':'Face tracking BLOCKED (tap to allow)';$('trk').className=s.trk?'on':'sv'}
@@ -501,6 +510,7 @@ function good(p){if(p[0]=='Kp_x_db')return[KP-5,KP+3];if(p[0]=='Kp_y_db')return[
 function note(p,v){var g=good(p),t=v<g[0]?p[8]:v>g[1]?p[9]:'';return t?'<i class="hi">'+t+'</i>':'<i class="ok">good</i>'}
 function base(){var fov=+$('shot').value,s=+(H.tsc||0.2);return Math.max(25,Math.min(77,Math.round(20*Math.log10(fov*0.75*FPS/s))))}
 function fmode(){$('fm').textContent=FS.follow_mode=='manual'?'Manual: staying on the person you locked.':'Automatic: following the biggest person in the search area.'}
+$('cal').onclick=function(){setv('calibrate_request',Date.now()%1000000000);$('calm').textContent='Calibrating: the camera moves for about 10 s. Refresh this page afterwards to see the result.'};
 $('lk').onclick=function(){setv('follow_mode','manual');setv('lock_request',Date.now()%1000000000);fmode();os('Lock sent. The green box should now be on that person.')};
 $('au2').onclick=function(){setv('follow_mode','auto');fmode()};
 var TAB={headroom:{head_top_pct:{tight:18,normal:25,generous:32}},lead:{lead_pct:{off:0,some:5,more:9}},sensitivity:{zone_w_pct:{high:12,medium:20,low:32},zone_h_pct:{high:12,medium:20,low:28}},seats:{search_b_pct:{none:0,low:15,medium:28,high:40}}};
@@ -513,7 +523,7 @@ function show1(p,v){var g=good(p);$('v_'+p[0]).innerHTML=fmt(p,v)+note(p,v);$('n
 function nudge(k,d){var p=P.filter(function(x){return x[0]==k})[0],v=Math.max(p[2],Math.min(p[3],(+FS[k]||0)+d));setv(k,v);$('s_'+k).value=v;show1(p,v)}
 function buildC(){var h='';C.forEach(function(c){h+='<label>'+c[1]+'</label><select id="c_'+c[0]+'">'+c[2].map(function(o){return '<option value="'+o[0]+'">'+o[1]+'</option>'}).join('')+'</select>'});$('ch').innerHTML=h;
 C.forEach(function(c){$('c_'+c[0]).onchange=function(){var v=this.value,t=TAB[c[0]];setv(c[0],typeof c[2][0][0]=='number'?+v:v);if(t&&v!='custom'){for(var k in t){FS[k]=t[k][v];var p=P.filter(function(x){return x[0]==k})[0];if(p&&$('s_'+k)){$('s_'+k).value=FS[k];show1(p,FS[k])}}}}})}
-function paintC(){C.forEach(function(c){var e=$('c_'+c[0]);if(e&&FS[c[0]]!==undefined)e.value=FS[c[0]]})}
+function paintC(){C.forEach(function(c){var e=$('c_'+c[0]);if(e&&FS[c[0]]!==undefined)e.value=FS[c[0]]});if(FS.x70_cal_msg!==undefined)$('calm').textContent=FS.x70_cal_msg}
 $('shot').onchange=function(){KP=base();if(SRC)paint()};
 function paint(){fmode();if(!$('c_headroom'))buildC();paintC();KP=base();P.forEach(function(p){var v=FS[p[0]];if(v===undefined)v=0;$('s_'+p[0]).value=v;show1(p,+v)});
 $('en').textContent=FS._en?'Plugin tracking is ON (tap to switch off)':'Plugin tracking is OFF (tap to switch on)';$('en').className=FS._en?'on':'sv';

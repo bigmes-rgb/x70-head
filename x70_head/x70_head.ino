@@ -6,6 +6,12 @@
     - VISCA for OBS:  "VISCA over TCP" port 5678 (Face Tracker PTZ)  and  "VISCA over IP / UDP" port 52381 (PTZ Controls)
     - Every speed change eases in and out. Travel limits you set from the page. 6 presets.
     - The joystick always wins over face tracking (tracking resumes 3 s after you let go).
+    - Tracker protocol 2 (plugin of Dec 2026 on): speeds in degrees per second, one S-curve motion profile
+      (x70_motion_profile.h, the same code the tracker uses), and the head's angle reported with a timestamp.
+      Messages (X70 head only):  8x 09 7E 00 FF  protocol version  ->  90 50 02 FF
+                                 8x 01 06 7F pppp tttt FF  speeds (hundredths of a degree/s, + = right / up)
+                                 8x 01 7E 03 aaaa dddd jjjj FF  profile: accel, braking (0.1 deg/s^2), jerk (deg/s^3)
+                                 8x 09 7E 02 FF  angle report;  8x 09 7E 03 pppp tttt FF  speeds and angle report
 
   Libraries: TMCStepper and FastAccelStepper.  Board: ESP32 Dev Module, Partition Scheme "Minimal SPIFFS (1.9MB APP with OTA)".
   Same wiring as the test sketch (soldering map v3).
@@ -41,6 +47,7 @@ const char *DEFAULT_PASS = "x70head123";   // device password until you change i
 #include <HTTPUpdate.h>
 #include <TMCStepper.h>
 #include <FastAccelStepper.h>
+#include "x70_motion_profile.h"
 
 // ---- pins (soldering map v3) ----
 const int EN_PIN    = 27;  // both drivers' EN. HIGH = motors off (the 10k holds it HIGH at start-up)
@@ -62,6 +69,7 @@ const float    STOP_TIME      = 0.5f;  // seconds to brake from top speed when c
 const uint32_t MANUAL_HOLD_MS = 3000;  // joystick beats face tracking for this long after you let go
 const uint32_t DEADMAN_MS     = 600;   // joystick page gone quiet -> stop
 const uint32_t VISCA_DEADMAN_MS = 3000; // OBS / tracker gone quiet while it had the head moving -> stop
+const uint32_t V2_DEADMAN_MS = 600;     // the same for protocol 2, which sends 25-50 commands a second -> ease to a stop
 
 TMC2209Stepper drvTilt(&Serial2, R_SENSE, TILT_ADDR);
 TMC2209Stepper drvPan (&Serial2, R_SENSE, PAN_ADDR);
@@ -80,7 +88,8 @@ IPAddress joyIP;                         // where the joystick box was last hear
 bool updateRequested = false;
 bool updMode = false;                     // started only to install an update: nothing else runs
 volatile int updStage = 0, updPct = 0, updTry = 0;   // 1 connecting, 2 downloading, 3 installed, 4 failed
-bool autoUpdate = true;                   // check GitHub by itself and install new builds while the head is idle
+bool autoUpdate = false;                  // check GitHub by itself and install new builds while the head is idle (off by
+                                          // default: equipment that may be on air never updates itself; never while OBS is connected)
 uint32_t lastInputMs = 0;                // last joystick / OBS command
 String fwMsg = "";
 
@@ -95,6 +104,7 @@ struct Axis {
   bool  going;                         // driving to a preset
   long  saved;                         // last position written to flash
   bool  trk;                           // the move in progress came from face tracking / OBS (uses the tracking ease)
+  bool  v2;                            // ... with protocol 2 (degrees per second): the S-curve profile instead of the ease
 };
 Axis pan  = {"pan",  'p', nullptr, &drvPan,  false, false, 0, false, false, 0, 0, 0, 0, 0, 0, false, 0};
 Axis tilt = {"tilt", 't', nullptr, &drvTilt, false, false, 0, false, false, 0, 0, 0, 0, 0, 0, false, 0};
@@ -108,6 +118,10 @@ bool  trackingOn = true;   // false = ignore OBS / face tracking (joystick box b
 float trackScale = 0.2f;   // tracking speed scale: 1.0 = the speeds of a Sony PTZ camera, lower = finer and gentler (tune page)
 float trackRamp  = 0.5f;   // seconds for a tracking speed change to ease in / out (tune page)
 uint32_t viscaLastMs = 0;  // last pan/tilt command from OBS
+// Protocol 2 tracking profile, camera degrees: set by the tracker (8x 01 7E 03), so the plugin knows exactly how the head
+// moves. Defaults until the tracker says otherwise.
+float trkAcc = 8.0f, trkDec = 14.0f, trkJerk = 60.0f;   // deg/s^2, deg/s^2, deg/s^3
+uint32_t v2Count = 0;                                  // protocol 2 commands received (diagnostics)
 // Camera speed in degrees per second for each VISCA speed number, as the Face Tracker plugin assumes it (Sony table).
 const float SONY_PAN[25]  = {0, 0.875f, 1.55f, 2.075f, 2.4f, 2.6f, 2.8f, 3.0f, 3.2f, 3.45f, 3.875f, 4.7f, 6.375f, 9.75f, 14.5f, 19.5f, 25.25f, 31.75f, 38.25f, 46.5f, 59.0f, 74.0f, 89.0f, 104.5f, 120.0f};
 const float SONY_TILT[19] = {0, 0.875f, 1.55f, 2.075f, 3.225f, 4.75f, 6.175f, 8.0f, 10.0f, 12.25f, 15.0f, 18.5f, 23.5f, 30.5f, 39.0f, 48.5f, 58.75f, 69.25f, 80.0f};
@@ -156,7 +170,7 @@ void loadAll() {
   joyScale = prefs.getFloat("jsc", 0.5f); maxRpm = prefs.getFloat("max", 120); ramp = prefs.getFloat("ramp", 1.0f);
   trackScale = prefs.getFloat("tsc", 0.2f); trackRamp = prefs.getFloat("tramp", 0.5f);
   wifiSsid = prefs.getString("ssid", ""); wifiPass = prefs.getString("wpass", ""); wifiSsid2 = prefs.getString("ssid2", ""); wifiPass2 = prefs.getString("wpass2", ""); devPass = prefs.getString("dpass", DEFAULT_PASS);
-  autoUpdate = prefs.getBool("auto", true);
+  autoUpdate = prefs.getBool("auto2", false);   // a new key: heads that had it on from older builds start with it off
   for (Axis *x : AX) {
     x->invert = prefs.getBool(k(*x, "inv").c_str(), false);
     x->gear   = prefs.getFloat(k(*x, "gear").c_str(), 0);
@@ -316,6 +330,7 @@ void motionTick(float dt) {
   }
   bool manual = (int32_t)(manualUntil - now) > 0;
   if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && now - viscaLastMs > VISCA_DEADMAN_MS) pan.viscaCmd = tilt.viscaCmd = 0;
+  if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && (pan.v2 || tilt.v2) && now - viscaLastMs > V2_DEADMAN_MS) pan.viscaCmd = tilt.viscaCmd = 0;
   for (Axis *xp : AX) {
     Axis &x = *xp;
     const int ai = xp == &tilt ? 1 : 0;
@@ -331,20 +346,30 @@ void motionTick(float dt) {
     float cap = capSps(x);
     float target = constrain(want * sgn(x), -cap, cap);                    // motor direction
     tTarget[ai] = target; int why = motorsOn || tWant[ai] == 0 ? (target != 0 ? WHY_EASING : WHY_IDLE) : WHY_MOTORS_OFF;
-    // critically damped follow: eases in and eases out, and copes with a target that keeps changing (face tracking)
-    float w = 4.74f / (x.trk ? trackRamp : ramp);                                                // reaches 95 % of the new speed in 'ramp' seconds
     float vBefore = x.v;
-    float acc = w * w * (target - x.v) - 2.0f * w * x.a;
-    x.a += acc * dt;
-    if (!x.trk) {
-      // Joystick moves: however hard the stick is thrown over, the speed builds up no faster than this, so a big
-      // move starts as gently as a small one. Stopping may be twice as quick, so letting go still stops promptly.
-      float aUp = maxSps() * joyScale / fmaxf(0.3f, ramp * 2.0f);
-      bool speedingUp = fabsf(target) > fabsf(x.v) && target * x.v >= 0;
-      float lim = speedingUp ? aUp : aUp * 2.0f;
-      x.a = constrain(x.a, -lim, lim);
+    if (x.trk && x.v2 && x.gear > 0) {
+      // Protocol 2 tracking: one jerk-limited S-curve with the tracker's limits (x70_motion_profile.h, the same code the
+      // tracker runs to know where the head will be). No second easing on top of the tracker's own.
+      const float k = x.gear * STEPS_PER_TURN / 360.0f;                                         // motor steps per camera degree
+      x70::profile_limits L{trkAcc * k, trkDec * k, trkJerk * k};
+      x70::profile_state ps; ps.v = x.v; ps.a = x.a;
+      x70::profile_step(ps, target, L, dt);
+      x.v = ps.v; x.a = ps.a;
+    } else {
+      // critically damped follow: eases in and eases out, and copes with a target that keeps changing (face tracking)
+      float w = 4.74f / (x.trk ? trackRamp : ramp);                                              // reaches 95 % of the new speed in 'ramp' seconds
+      float acc = w * w * (target - x.v) - 2.0f * w * x.a;
+      x.a += acc * dt;
+      if (!x.trk) {
+        // Joystick moves: however hard the stick is thrown over, the speed builds up no faster than this, so a big
+        // move starts as gently as a small one. Stopping may be twice as quick, so letting go still stops promptly.
+        float aUp = maxSps() * joyScale / fmaxf(0.3f, ramp * 2.0f);
+        bool speedingUp = fabsf(target) > fabsf(x.v) && target * x.v >= 0;
+        float lim = speedingUp ? aUp : aUp * 2.0f;
+        x.a = constrain(x.a, -lim, lim);
+      }
+      x.v += x.a * dt;
     }
-    x.v += x.a * dt;
     // limits: the closer to the end, the slower it may go toward it
     long pos = x.st->getCurrentPosition();
     float brake = maxSps() / STOP_TIME;
@@ -410,6 +435,20 @@ int viscaPos(const Axis &x) {                  // Sony units: about 0.075 degree
 long viscaToSteps(const Axis &x, int units) { return (long)lroundf(units * 0.075f / 360.0f * x.gear * STEPS_PER_TURN * sgn(x)); }
 int nib4(const uint8_t *p) { return (int16_t)(((p[0] & 15) << 12) | ((p[1] & 15) << 8) | ((p[2] & 15) << 4) | (p[3] & 15)); }
 
+// Protocol 2 speeds: pppp tttt, signed 16 bits each (4 half-bytes), hundredths of a degree per second of the camera,
+// + = right / up. Taken through the S-curve profile in motionTick.
+void v2Speeds(const uint8_t *q) {
+  int16_t pv = (int16_t)(uint16_t)((q[0] & 15) << 12 | (q[1] & 15) << 8 | (q[2] & 15) << 4 | (q[3] & 15));
+  int16_t tv = (int16_t)(uint16_t)((q[4] & 15) << 12 | (q[5] & 15) << 8 | (q[6] & 15) << 4 | (q[7] & 15));
+  viscaLastMs = millis(); v2Count++;
+  const float kp = pan.gear > 0 ? pan.gear * STEPS_PER_TURN / 360.0f : 0, kt = tilt.gear > 0 ? tilt.gear * STEPS_PER_TURN / 360.0f : 0;
+  pan.viscaCmd = pv * 0.01f * kp;                                           // gears not known yet: 0, the tracker sees the flag
+  tilt.viscaCmd = tv * 0.01f * kt;
+  pan.v2 = tilt.v2 = true;
+  if (pv != 0 || tv != 0) lastInputMs = millis();
+  if (!trackingOn) pan.viscaCmd = tilt.viscaCmd = 0;
+}
+
 // Handles one VISCA packet (ends with FF). Writes the reply into out, returns its length.
 int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
   static const uint8_t done[] = {0x90, 0x41, 0xFF, 0x90, 0x51, 0xFF};      // ACK + completed
@@ -435,17 +474,57 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
       }
       uint8_t r[] = {0x90, 0x50, st[0], st[1], 0xFF}; memcpy(out, r, sizeof r); return sizeof r;
     }
+    // Protocol version (X70 head only): 8x 09 7E 00 FF -> 90 50 0v FF. 2 = degrees per second, S-curve, angle report.
+    if (n >= 5 && p[2] == 0x7E && p[3] == 0x00) { const uint8_t r[] = {0x90, 0x50, 0x02, 0xFF}; memcpy(out, r, sizeof r); return sizeof r; }
+    // Angle report (protocol 2): 8x 09 7E 02 FF -> 90 50, pan and tilt angle (signed 32 bits, thousandths of a degree,
+    // 8 half-bytes each; + = right / up), pan and tilt speed (signed 16 bits, hundredths of a degree per second, 4 half-
+    // bytes each), the two "do you obey" states (as 7E 01), the head's millisecond clock (8 half-bytes) and flags
+    // (1 = pan gears known, 2 = tilt gears known, 4 = tracking allowed, 8 = motors on), FF.
+    // Set the speeds and report in one exchange (protocol 2, what the tracker sends 30-40 times a second):
+    // 8x 09 7E 03 pppp tttt FF -> as 8x 01 06 7F pppp tttt FF, then the reply of 8x 09 7E 02.
+    if (n >= 13 && p[2] == 0x7E && p[3] == 0x03) { v2Speeds(p + 4); }
+    if (n >= 5 && p[2] == 0x7E && (p[3] == 0x02 || (p[3] == 0x03 && n >= 13))) {
+      uint32_t now = millis();
+      int i = 0;
+      auto put = [&](uint32_t v, int halves) { for (int s = 4 * (halves - 1); s >= 0; s -= 4) out[i++] = (uint8_t)((v >> s) & 15); };
+      out[i++] = 0x90; out[i++] = 0x50;
+      int32_t a[2]; int16_t v[2]; uint8_t st[2];
+      for (int ai = 0; ai < 2; ai++) {
+        const Axis &x = ai ? tilt : pan;
+        const long pos = x.st ? (long)(x.st->getCurrentPosition() * sgn(x)) : 0;
+        a[ai] = (int32_t)lroundf(stepsToDeg(x, pos) * 1000.0f);
+        const float k = x.gear > 0 ? x.gear * STEPS_PER_TURN / 360.0f : 0;
+        v[ai] = (int16_t)constrain(lroundf(k > 0 ? x.v * sgn(x) / k * 100.0f : 0.0f), -32000L, 32000L);
+        int w = whyCode[ai];
+        st[ai] = (!x.st || !motorsOn) ? 4 : !trackingOn ? 1 : (int32_t)(manualUntil - now) > 0 ? 2
+               : (w == WHY_LIMIT_HI || w == WHY_LIMIT_LO) ? 3 : w == WHY_PRESET ? 5 : 0;
+      }
+      put((uint32_t)a[0], 8); put((uint32_t)a[1], 8);
+      put((uint16_t)v[0], 4); put((uint16_t)v[1], 4);
+      out[i++] = st[0]; out[i++] = st[1];
+      put(now, 8);
+      out[i++] = (uint8_t)((pan.gear > 0 ? 1 : 0) | (tilt.gear > 0 ? 2 : 0) | (trackingOn ? 4 : 0) | (motorsOn ? 8 : 0));
+      out[i++] = 0xFF;
+      return i;
+    }
     if (n >= 5 && p[2] == 0x04 && p[3] == 0x47) { const uint8_t r[] = {0x90, 0x50, 0, 0, 0, 0, 0xFF}; memcpy(out, r, sizeof r); return sizeof r; }   // zoom position
     if (n >= 5 && p[2] == 0x04 && p[3] == 0x00) { const uint8_t r[] = {0x90, 0x50, 0x02, 0xFF}; memcpy(out, r, sizeof r); return sizeof r; }         // power: on
     if (n >= 5 && p[2] == 0x00 && p[3] == 0x02) { const uint8_t r[] = {0x90, 0x50, 0x00, 0x01, 0x58, 0x70, 0x02, 0x00, 0x02, 0xFF};   /* model 5870 = X70 head that takes exact speeds (06 7E) */ memcpy(out, r, sizeof r); return sizeof r; }
     const uint8_t r[] = {0x90, 0x60, 0x02, 0xFF}; memcpy(out, r, sizeof r); return sizeof r;                                                       // not supported
   }
   if (p[1] == 0x01) {                                                       // commands
-    if (n >= 13 && p[2] == 0x06 && p[3] == 0x7E) {                          // pan/tilt drive with exact speeds (X70 head only)
+    if (n >= 13 && p[2] == 0x06 && p[3] == 0x7F) {                          // protocol 2: degrees per second (X70 head only)
+      v2Speeds(p + 4);
+    } else if (n >= 17 && p[2] == 0x7E && p[3] == 0x03) {                   // protocol 2: the tracking profile's limits
+      // 8x 01 7E 03 aaaa dddd jjjj FF: acceleration and braking in tenths of a degree/s^2, jerk in degrees/s^3.
+      const float a = nib4(p + 4) * 0.1f, d = nib4(p + 8) * 0.1f, j = (float)(uint16_t)nib4(p + 12);
+      trkAcc = constrain(a, 0.5f, 200.0f); trkDec = constrain(d, 0.5f, 300.0f); trkJerk = constrain(j, 5.0f, 3000.0f);
+    } else if (n >= 13 && p[2] == 0x06 && p[3] == 0x7E) {                   // pan/tilt drive with exact speeds (X70 head only)
       int16_t pv = (int16_t)(uint16_t)((p[4] & 15) << 12 | (p[5] & 15) << 8 | (p[6] & 15) << 4 | (p[7] & 15));
       int16_t tv = (int16_t)(uint16_t)((p[8] & 15) << 12 | (p[9] & 15) << 8 | (p[10] & 15) << 4 | (p[11] & 15));
       float ps = fineSps(pan, pv * 0.01f, false), ts = fineSps(tilt, tv * 0.01f, true);
       viscaLastMs = millis();
+      pan.v2 = tilt.v2 = false;
       pan.viscaCmd  = pv < 0 ? -ps : ps;                                     // + = right
       tilt.viscaCmd = tv < 0 ? ts : -ts;                                     // + = down, as in the standard command
       if (ps != 0 || ts != 0) lastInputMs = millis();
@@ -453,6 +532,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
     } else if (n >= 9 && p[2] == 0x06 && p[3] == 0x01) {                    // pan/tilt drive
       float ps = viscaSps(pan, p[4], false), ts = viscaSps(tilt, p[5], true);
       viscaLastMs = millis();
+      pan.v2 = tilt.v2 = false;
       pan.viscaCmd  = p[6] == 0x01 ? -ps : (p[6] == 0x02 ? ps : 0);         // 01 left, 02 right
       if (p[6] != 0x03 || p[7] != 0x03) lastInputMs = millis();
       tilt.viscaCmd = p[7] == 0x01 ? ts : (p[7] == 0x02 ? -ts : 0);         // 01 up, 02 down
@@ -478,7 +558,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
 
 void viscaPoll() {
   static uint8_t buf[32]; static int len = 0;
-  uint8_t out[24];
+  uint8_t out[48];
   // TCP (Face Tracker PTZ "VISCA over TCP")
   if (!viscaClient || !viscaClient.connected()) {
     if (obsUp) { obsUp = false; viscaClient.stop(); pan.viscaCmd = tilt.viscaCmd = 0; len = 0; ev("OBS disconnected (it reconnects when replies are late)"); }     // tracker went away: stop
@@ -513,12 +593,12 @@ void viscaPoll() {
   if (sz >= 9 && sz <= 40) {
     uint8_t pk[40]; int got = viscaUdp.read(pk, sizeof pk);
     if (got >= 9) {
-      uint8_t rp[40]; int r = 0; uint16_t type = (pk[0] << 8) | pk[1];
+      uint8_t rp[64]; int r = 0; uint16_t type = (pk[0] << 8) | pk[1];
       memcpy(rp, pk, 8);
       if (type == 0x0200) { rp[0] = 0x02; rp[1] = 0x01; rp[8] = 0x01; r = 1; }             // reset sequence number
       else { rp[0] = 0x01; rp[1] = 0x11; r = viscaHandle(pk + 8, got - 8, rp + 8); }
       for (int i = 0, start = 0; i < r; i++) if (rp[8 + i] == 0xFF || type == 0x0200) {     // one datagram per reply (ACK, then completed)
-        uint8_t one[40]; int m = i - start + 1;
+        uint8_t one[64]; int m = i - start + 1;
         memcpy(one, rp, 8); memcpy(one + 8, rp + 8 + start, m); one[2] = 0; one[3] = (uint8_t)m;
         viscaUdp.beginPacket(viscaUdp.remoteIP(), viscaUdp.remotePort()); viscaUdp.write(one, 8 + m); viscaUdp.endPacket();
         start = i + 1;
@@ -642,11 +722,11 @@ void sendStatus() {
   else if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0 || pan.going || tilt.going) && (int32_t)(manualUntil - now) <= 0) src = 2;
   if (src == 0 && !trackingOn && viscaLastMs != 0 && now - viscaLastMs < 2000) src = 3;   // OBS is talking but blocked
   long pp = pan.st ? (long)(pan.st->getCurrentPosition() * sgn(pan)) : 0, tp = tilt.st ? (long)(tilt.st->getCurrentPosition() * sgn(tilt)) : 0;
-  static char b[2100]; String ipS = WiFi.localIP().toString(), jipS = (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyIP.toString() : String("");
+  static char b[2400]; String ipS = WiFi.localIP().toString(), jipS = (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyIP.toString() : String("");
   snprintf(b, sizeof b,
     "{\"on\":%d,\"trk\":%d,\"src\":%d,\"pd\":%.2f,\"td\":%.2f,\"pt\":%.3f,\"tt\":%.3f,\"gp\":%.2f,\"gt\":%.2f,\"pl\":%d,\"tl\":%d,\"dp\":%d,\"dt\":%d,"
     "\"max\":%d,\"ramp\":%.1f,\"tsc\":%.2f,\"tramp\":%.1f,\"rssi\":%d,\"ps\":[%d,%d,%d,%d,%d,%d],\"fw\":%d,\"auto\":%d,\"lat\":%d,\"jfw\":%d,\"jon\":%d,\"ip\":\"%s\",\"jip\":\"%s\",\"ust\":%d,\"upc\":%d,\"utry\":%d,\"chk\":%d,\"obs\":%d,\"jsc\":%.2f,\"heap\":%d,\"blk\":%d,\"msg\":\"%s\",\"sd\":%d,\"inv\":[%d,%d],\"lm\":[%d,%d,%d,%d],\"lv\":[%.3f,%.3f,%.3f,%.3f],"
-    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f]}",
+    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f]}",
     motorsOn, trackingOn, src, stepsToDeg(pan, pp), stepsToDeg(tilt, tp), pp / STEPS_PER_TURN, tp / STEPS_PER_TURN, pan.gear, tilt.gear,
     limited(pan), limited(tilt), pan.found, tilt.found, (int)maxRpm, ramp, trackScale, trackRamp, (int)WiFi.RSSI(),
     presetSet[0], presetSet[1], presetSet[2], presetSet[3], presetSet[4], presetSet[5],
@@ -663,7 +743,8 @@ void sendStatus() {
     // each stick as the head has it right now, share of the stick's full speed: page pan, page tilt, box pan, box tilt (0 once it has gone quiet)
     (millis() - stickMs[0] < DEADMAN_MS ? stickCmd[0][0] : 0) / (maxSps() * joyScale), (millis() - stickMs[0] < DEADMAN_MS ? stickCmd[0][1] : 0) / (maxSps() * joyScale),
     (millis() - stickMs[1] < DEADMAN_MS ? stickCmd[1][0] : 0) / (maxSps() * joyScale), (millis() - stickMs[1] < DEADMAN_MS ? stickCmd[1][1] : 0) / (maxSps() * joyScale),
-    pan.v * sgn(pan) / STEPS_PER_TURN, tilt.v * sgn(tilt) / STEPS_PER_TURN);
+    pan.v * sgn(pan) / STEPS_PER_TURN, tilt.v * sgn(tilt) / STEPS_PER_TURN,
+    (int)(devPass == DEFAULT_PASS), (int)(pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000), trkAcc, trkDec, trkJerk);
   web.send(200, "application/json", b);
 }
 
@@ -696,7 +777,7 @@ void webSetup() {
     if (web.hasArg("invp")) { pan.invert = !pan.invert; prefs.putBool("pinv", pan.invert); }
     if (web.hasArg("invt")) { tilt.invert = !tilt.invert; prefs.putBool("tinv", tilt.invert); }
     if (web.hasArg("gp"))   { pan.gear = fmaxf(0, web.arg("gp").toFloat()); prefs.putFloat("pgear", pan.gear); }
-    if (web.hasArg("auto")) { autoUpdate = !autoUpdate; prefs.putBool("auto", autoUpdate); }
+    if (web.hasArg("auto")) { autoUpdate = !autoUpdate; prefs.putBool("auto2", autoUpdate); }
     if (web.hasArg("gt"))   { tilt.gear = fmaxf(0, web.arg("gt").toFloat()); prefs.putFloat("tgear", tilt.gear); }
     sendStatus();
   });
@@ -939,7 +1020,8 @@ void loop() {
   if (now - lastDrvCheck > 1000UL && !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0) {
     lastDrvCheck = now; driverWatch();
   }
-  bool quiet = !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0 &&
+  // Quiet: nothing moving or asked for, OBS not connected (it may be streaming), and nothing for 5 minutes.
+  bool quiet = !obsUp && !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0 &&
                ((lastInputMs == 0 && lastMoveMs == 0) || (now - lastInputMs > 300000UL && now - lastMoveMs > 300000UL));
   if (online && quiet && now > 45000UL && (lastCheck == 0 || now - lastCheck > 600000UL)) {
     lastCheck = now;
