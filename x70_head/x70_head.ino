@@ -121,6 +121,11 @@ uint32_t viscaLastMs = 0;  // last pan/tilt command from OBS
 // Protocol 2 tracking profile, camera degrees: set by the tracker (8x 01 7E 03), so the plugin knows exactly how the head
 // moves. Defaults until the tracker says otherwise.
 float trkAcc = 8.0f, trkDec = 14.0f, trkJerk = 60.0f;   // deg/s^2, deg/s^2, deg/s^3
+// What the tracker in OBS is doing (protocol 2, 8x 01 7E 04): status id, colour level, direction, countdown s,
+// progress %, flags, people, picture width (tenths of a degree), video delay (ms), pan gear play (hundredths of a
+// degree). The pages turn the id into words (pages.h, trkWords). 0 = none received yet.
+uint16_t trkStat[10] = {0};
+uint32_t trkStatMs = 0, trkStatCount = 0;
 uint32_t v2Count = 0;                                  // protocol 2 commands received (diagnostics)
 uint32_t v2Reports = 0, v2Deadman = 0, v2GapMax = 0, v2PrevMs = 0;   // reports sent, stops for silence, longest gap while driving
 // Camera speed in degrees per second for each VISCA speed number, as the Face Tracker plugin assumes it (Sony table).
@@ -522,6 +527,11 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
       // 8x 01 7E 03 aaaa dddd jjjj FF: acceleration and braking in tenths of a degree/s^2, jerk in degrees/s^3.
       const float a = nib4(p + 4) * 0.1f, d = nib4(p + 8) * 0.1f, j = (float)(uint16_t)nib4(p + 12);
       trkAcc = constrain(a, 0.5f, 200.0f); trkDec = constrain(d, 0.5f, 300.0f); trkJerk = constrain(j, 5.0f, 3000.0f);
+    } else if (n >= 24 && p[2] == 0x7E && p[3] == 0x04) {                   // protocol 2: what the tracker is doing
+      static const uint8_t len[10] = {2, 1, 1, 2, 2, 2, 1, 3, 3, 2};          // half-bytes of each field
+      int k = 4;
+      for (int f = 0; f < 10; f++) { uint16_t v = 0; for (int h = 0; h < len[f]; h++) v = (uint16_t)(v << 4 | (p[k++] & 15)); trkStat[f] = v; }
+      trkStatMs = millis(); trkStatCount++;
     } else if (n >= 13 && p[2] == 0x06 && p[3] == 0x7E) {                   // pan/tilt drive with exact speeds (X70 head only)
       int16_t pv = (int16_t)(uint16_t)((p[4] & 15) << 12 | (p[5] & 15) << 8 | (p[6] & 15) << 4 | (p[7] & 15));
       int16_t tv = (int16_t)(uint16_t)((p[8] & 15) << 12 | (p[9] & 15) << 8 | (p[10] & 15) << 4 | (p[11] & 15));
@@ -725,11 +735,11 @@ void sendStatus() {
   else if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0 || pan.going || tilt.going) && (int32_t)(manualUntil - now) <= 0) src = 2;
   if (src == 0 && !trackingOn && viscaLastMs != 0 && now - viscaLastMs < 2000) src = 3;   // OBS is talking but blocked
   long pp = pan.st ? (long)(pan.st->getCurrentPosition() * sgn(pan)) : 0, tp = tilt.st ? (long)(tilt.st->getCurrentPosition() * sgn(tilt)) : 0;
-  static char b[2400]; String ipS = WiFi.localIP().toString(), jipS = (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyIP.toString() : String("");
+  static char b[2600]; String ipS = WiFi.localIP().toString(), jipS = (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyIP.toString() : String("");
   snprintf(b, sizeof b,
     "{\"on\":%d,\"trk\":%d,\"src\":%d,\"pd\":%.2f,\"td\":%.2f,\"pt\":%.3f,\"tt\":%.3f,\"gp\":%.2f,\"gt\":%.2f,\"pl\":%d,\"tl\":%d,\"dp\":%d,\"dt\":%d,"
     "\"max\":%d,\"ramp\":%.1f,\"tsc\":%.2f,\"tramp\":%.1f,\"rssi\":%d,\"ps\":[%d,%d,%d,%d,%d,%d],\"fw\":%d,\"auto\":%d,\"lat\":%d,\"jfw\":%d,\"jon\":%d,\"ip\":\"%s\",\"jip\":\"%s\",\"ust\":%d,\"upc\":%d,\"utry\":%d,\"chk\":%d,\"obs\":%d,\"jsc\":%.2f,\"heap\":%d,\"blk\":%d,\"msg\":\"%s\",\"sd\":%d,\"inv\":[%d,%d],\"lm\":[%d,%d,%d,%d],\"lv\":[%.3f,%.3f,%.3f,%.3f],"
-    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f]}",
+    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld]}",
     motorsOn, trackingOn, src, stepsToDeg(pan, pp), stepsToDeg(tilt, tp), pp / STEPS_PER_TURN, tp / STEPS_PER_TURN, pan.gear, tilt.gear,
     limited(pan), limited(tilt), pan.found, tilt.found, (int)maxRpm, ramp, trackScale, trackRamp, (int)WiFi.RSSI(),
     presetSet[0], presetSet[1], presetSet[2], presetSet[3], presetSet[4], presetSet[5],
@@ -747,7 +757,11 @@ void sendStatus() {
     (millis() - stickMs[0] < DEADMAN_MS ? stickCmd[0][0] : 0) / (maxSps() * joyScale), (millis() - stickMs[0] < DEADMAN_MS ? stickCmd[0][1] : 0) / (maxSps() * joyScale),
     (millis() - stickMs[1] < DEADMAN_MS ? stickCmd[1][0] : 0) / (maxSps() * joyScale), (millis() - stickMs[1] < DEADMAN_MS ? stickCmd[1][1] : 0) / (maxSps() * joyScale),
     pan.v * sgn(pan) / STEPS_PER_TURN, tilt.v * sgn(tilt) / STEPS_PER_TURN,
-    (int)(devPass == DEFAULT_PASS), (int)(pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000), trkAcc, trkDec, trkJerk);
+    (int)(devPass == DEFAULT_PASS), (int)(pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000), trkAcc, trkDec, trkJerk,
+    // the tracker's status and how old it is (ms; -1 never received)
+    (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned)trkStat[2], (unsigned)trkStat[3], (unsigned)trkStat[4],
+    (unsigned)trkStat[5], (unsigned)trkStat[6], (unsigned)trkStat[7], (unsigned)trkStat[8], (unsigned)trkStat[9],
+    trkStatMs ? (long)(now - trkStatMs) : -1L);
   web.send(200, "application/json", b);
 }
 
@@ -846,6 +860,7 @@ void webSetup() {
     snprintf(l, sizeof l, "sticks: page pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets), box pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets)\n", stickCmd[0][0], stickCmd[0][1], stickMs[0] ? (long)(now - stickMs[0]) : -1L, (unsigned long)stickCount[0], stickCmd[1][0], stickCmd[1][1], stickMs[1] ? (long)(now - stickMs[1]) : -1L, (unsigned long)stickCount[1]); t += l;
     snprintf(l, sizeof l, "movement task, longest ever per part: lock wait %lu ms, movement %lu ms, OBS link %lu ms, joystick link %lu ms. OBS replies not sent %lu, stuck OBS connections closed %lu\n", (unsigned long)secMax[0], (unsigned long)secMax[1], (unsigned long)secMax[2], (unsigned long)secMax[3], (unsigned long)obsDropped, (unsigned long)obsKicked); t += l;
     snprintf(l, sizeof l, "protocol 2 (degrees per second): %s, speed commands %lu, angle reports %lu, stops for 0.6 s of silence %lu, longest gap between commands %lu ms; profile: speed-up %.1f deg/s2, braking %.1f deg/s2, jerk %.0f deg/s3\n", (pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000) ? "driving" : "not driving", (unsigned long)v2Count, (unsigned long)v2Reports, (unsigned long)v2Deadman, (unsigned long)v2GapMax, trkAcc, trkDec, trkJerk); t += l;
+    snprintf(l, sizeof l, "tracker status: id %u, level %u, %lu received, last %ld ms ago\n", (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned long)trkStatCount, trkStatMs ? (long)(now - trkStatMs) : -1L); t += l;
     snprintf(l, sizeof l, "Wi-Fi %d dBm, free memory %d KB, longest pause: movement task %lu ms, web side %lu ms, page requests %lu\nlast requests (seconds since power-up):\n", (int)WiFi.RSSI(), (int)(ESP.getFreeHeap() / 1024), (unsigned long)ctlMaxMs, (unsigned long)loopMaxMs, (unsigned long)httpCount); t += l;
     for (int i = 0; i < 10; i++) { const char *r = reqLog[(reqHead + i) % 10]; if (r[0]) { t += "  "; t += r; t += '\n'; } }
     web.sendHeader("Cache-Control", "no-store"); web.send(200, "text/plain", t);
