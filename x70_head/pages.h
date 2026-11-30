@@ -612,7 +612,7 @@ $('en').onclick=function(){var v=!FS._en;req('SetSourceFilterEnabled',{sourceNam
 $('ix').onclick=function(){setv('invert_x',!FS.invert_x);paint()};$('iy').onclick=function(){setv('invert_y',!FS.invert_y);paint()};
 // Start values: loop gain about 1 per second for the chosen shot width, the OBS frame rate and the head's speed scale.
 function rec(){
-var v={x70_feel:'normal',x70_tilt:'calm',x70_session_log:true,zone_mode:true,headroom:'normal',head_top_pct:25,lead:'some',lead_pct:5,sensitivity:'medium',zone_w_pct:20,zone_h_pct:20,zone_strength:1,zone_anticipation:1,scope:'pt',pursuit_s:2,lock_hold:10,person_model:'tiny',detector_engine:2,pose:true,invert_x:false,invert_y:false};
+var v={x70_feel:'normal',x70_tilt:'calm',x70_session_log:true,zone_mode:true,headroom:'normal',head_top_pct:25,lead:'off',lead_pct:5,sensitivity:'medium',zone_w_pct:20,zone_h_pct:20,zone_strength:1,zone_anticipation:1,scope:'pt',pursuit_s:2,lock_hold:10,person_model:'tiny',detector_engine:2,pose:true,invert_x:false,invert_y:false};
 Object.assign(FS,v);req('SetSourceFilterSettings',{sourceName:SRC,filterName:FLT,filterSettings:v,overlay:true}).then(function(){paint();os('Recommended settings loaded. The search area was left as it is.')},function(e){os('OBS error: '+e)})}
 $('rec').onclick=rec;$('go').onclick=connect;
 try{var sv=JSON.parse(localStorage.getItem('x70obs')||'null');if(sv){$('ip').value=sv.ip;$('port').value=sv.port;$('pw').value=sv.pw}}catch(e){}
