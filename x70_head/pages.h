@@ -493,7 +493,7 @@ var P=[['head_top_pct','Head: distance from the top',5,60,1,' % of height',18,30
 ['search_t_pct','Search area: ignore the top',0,80,1,' % of height',0,10,'','tall people are missed',0],
 ['search_l_pct','Search area: ignore the left side',0,80,1,' % of width',0,15,'','person is lost on the left',0],
 ['search_r_pct','Search area: ignore the right side',0,80,1,' % of width',0,15,'','person is lost on the right',0]];
-var C=[['x70_feel','Feel',[['calm','Calm: waits longer, moves gently'],['normal','Normal'],['lively','Lively: follows sooner and quicker'],['predictive','Predictive (new): plans each move a second ahead, to keep him centred']]],
+var C=[['x70_feel','Feel',[['calm','Calm: waits longer, moves gently'],['normal','Normal'],['lively','Lively: follows sooner and quicker']]],
 ['x70_tilt','Tilt',[['calm','Calm: keeps the head room, ignores nods and bows'],['locked','Locked: moves only to keep the head in the picture'],['off','Off: stays where the joystick left it']]],
 ['headroom','Head room (space above the head)',[['tight','Tight (closer shots)'],['normal','Normal'],['generous','Generous (wide shots)'],['custom','Custom (number below)']]],
 ['lead','Space in front of a walking person',[['off','None: always centred'],['some','A little'],['more','More'],['custom','Custom (number below)']]],
