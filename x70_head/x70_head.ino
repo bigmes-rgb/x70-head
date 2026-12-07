@@ -147,6 +147,7 @@ uint32_t ctlMaxMs = 0;              // longest pause of the control task
 volatile uint32_t ctlAliveMs = 0;   // when the control task last went round
 uint32_t secMax[4] = {0, 0, 0, 0};  // the longest each part of the control task ever took, ms: waiting for the lock, movement, OBS, joystick box
 uint32_t obsDropped = 0, obsKicked = 0;   // replies to OBS that could not be sent at once; times a stuck OBS connection was closed
+uint32_t obsReplaced = 0;                 // times a new OBS connection replaced one the head still thought was open
 
 // ---- telemetry: what each axis was asked to do on the last motion tick, what it did, and what stopped it
 enum { WHY_IDLE = 0, WHY_MOVING, WHY_NO_MOTOR, WHY_MOTORS_OFF, WHY_PRESET, WHY_LIMIT_HI, WHY_LIMIT_LO, WHY_EASING };
@@ -573,10 +574,19 @@ void viscaPoll() {
   static uint8_t buf[32]; static int len = 0;
   uint8_t out[48];
   // TCP (Face Tracker PTZ "VISCA over TCP")
-  if (!viscaClient || !viscaClient.connected()) {
-    if (obsUp) { obsUp = false; viscaClient.stop(); pan.viscaCmd = tilt.viscaCmd = 0; len = 0; ev("OBS disconnected (it reconnects when replies are late)"); }     // tracker went away: stop
+  if (obsUp && (!viscaClient || !viscaClient.connected())) {
+    obsUp = false; viscaClient.stop(); pan.viscaCmd = tilt.viscaCmd = 0; len = 0; ev("OBS disconnected (it reconnects when replies are late)");     // tracker went away: stop
+  }
+  // A new connection always takes over. OBS opens one only when its old one has stopped answering; after a Wi-Fi
+  // drop the head may never hear that the old one closed, and then waited on it for ever while OBS knocked in vain
+  // ("No camera connection" until the head was switched off and on).
+  if (viscaTcp.hasClient()) {
     WiFiClient c = viscaTcp.accept();
-    if (c) { obsUp = true; viscaClient = c; viscaClient.setNoDelay(true); len = 0; ev("OBS connected from %s", c.remoteIP().toString().c_str()); }
+    if (c) {
+      if (viscaClient && viscaClient.connected()) { obsReplaced++; ev("OBS connected again: the earlier connection was dead, closed"); }
+      viscaClient.stop(); pan.viscaCmd = tilt.viscaCmd = 0;
+      obsUp = true; viscaClient = c; viscaClient.setNoDelay(true); len = 0; ev("OBS connected from %s", c.remoteIP().toString().c_str());
+    }
   }
   if (viscaClient && viscaClient.connected()) {
     int guard = 64;
@@ -858,7 +868,7 @@ void webSetup() {
       snprintf(l, sizeof l, "  motor position %ld steps. motor low limit %s %ld, motor high limit %s %ld, cap %.0f steps/s\n  commands: page-or-box stick %.0f, OBS %.0f, preset move %d\n", pos, x.hasLo ? "SET" : "none", x.lo, x.hasHi ? "SET" : "none", x.hi, capSps(x), x.webCmd, x.viscaCmd, (int)x.going); t += l;
     }
     snprintf(l, sizeof l, "sticks: page pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets), box pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets)\n", stickCmd[0][0], stickCmd[0][1], stickMs[0] ? (long)(now - stickMs[0]) : -1L, (unsigned long)stickCount[0], stickCmd[1][0], stickCmd[1][1], stickMs[1] ? (long)(now - stickMs[1]) : -1L, (unsigned long)stickCount[1]); t += l;
-    snprintf(l, sizeof l, "movement task, longest ever per part: lock wait %lu ms, movement %lu ms, OBS link %lu ms, joystick link %lu ms. OBS replies not sent %lu, stuck OBS connections closed %lu\n", (unsigned long)secMax[0], (unsigned long)secMax[1], (unsigned long)secMax[2], (unsigned long)secMax[3], (unsigned long)obsDropped, (unsigned long)obsKicked); t += l;
+    snprintf(l, sizeof l, "movement task, longest ever per part: lock wait %lu ms, movement %lu ms, OBS link %lu ms, joystick link %lu ms. OBS replies not sent %lu, stuck OBS connections closed %lu, dead OBS connections replaced %lu\n", (unsigned long)secMax[0], (unsigned long)secMax[1], (unsigned long)secMax[2], (unsigned long)secMax[3], (unsigned long)obsDropped, (unsigned long)obsKicked, (unsigned long)obsReplaced); t += l;
     snprintf(l, sizeof l, "protocol 2 (degrees per second): %s, speed commands %lu, angle reports %lu, stops for 0.6 s of silence %lu, longest gap between commands %lu ms; profile: speed-up %.1f deg/s2, braking %.1f deg/s2, jerk %.0f deg/s3\n", (pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000) ? "driving" : "not driving", (unsigned long)v2Count, (unsigned long)v2Reports, (unsigned long)v2Deadman, (unsigned long)v2GapMax, trkAcc, trkDec, trkJerk); t += l;
     snprintf(l, sizeof l, "tracker status: id %u, level %u, %lu received, last %ld ms ago\n", (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned long)trkStatCount, trkStatMs ? (long)(now - trkStatMs) : -1L); t += l;
     snprintf(l, sizeof l, "Wi-Fi %d dBm, free memory %d KB, longest pause: movement task %lu ms, web side %lu ms, page requests %lu\nlast requests (seconds since power-up):\n", (int)WiFi.RSSI(), (int)(ESP.getFreeHeap() / 1024), (unsigned long)ctlMaxMs, (unsigned long)loopMaxMs, (unsigned long)httpCount); t += l;
