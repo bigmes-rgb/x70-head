@@ -35,6 +35,7 @@ body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-appl
 #hero.lv::before{content:"";display:inline-block;width:.42em;height:.42em;border-radius:50%;background:currentColor;margin:0 .4em .12em 0;vertical-align:middle}
 #hero.mv::before{animation:pu 1.1s ease-in-out infinite}@keyframes pu{50%{opacity:.3;transform:scale(.75)}}
 #hero em{font-style:normal;font-weight:500;opacity:.8;font-size:.72em;white-space:nowrap}
+#hero .who{display:inline-block;font-size:12px;font-weight:650;letter-spacing:.04em;padding:3px 9px;border-radius:99px;margin-left:8px;vertical-align:5px;border:1px solid var(--ln);color:var(--dm);background:var(--s1)}#hero .who.g{color:#4cd08a;border-color:#2e6b48;background:#11291c}#hero .who.a{color:#ffb347;border-color:#5b4520;background:#2a2113}#hero .who.r{color:#ff7a70;border-color:#6b2a25;background:#2b1514}
 #sub .why{display:block;margin:4px 0 6px;color:#c3cad5;line-height:1.38;font-size:14px}
 #tb{height:4px;border-radius:2px;background:var(--s2);margin:8px 0 2px;overflow:hidden}#tb u{display:block;height:100%;width:0;background:var(--ac);transition:width .35s}
 #sub{color:var(--dm);font-size:13px;min-height:19px}
@@ -269,7 +270,7 @@ case 13:W=['Easing back to frame him','He has stood off-centre for a few seconds
 case 14:W=['Turning after him '+ar,'He walked out of the picture to the '+side+'. The camera turns that way for up to 2 seconds to find him.'];break;
 case 20:W=['Lost sight of him for a moment','The camera keeps the shot where he was and picks him up again as soon as he is seen.'];break;
 case 21:W=['Lost him: holding the shot',cd>=0?'If he is not seen again within '+cd+' s, the camera follows the biggest person on stage. To choose, put the yellow cross on him and press LOCK.':'Waiting for him to come back. To follow him again now, put the yellow cross on him and press LOCK.'];break;
-case 22:W=['Nobody to follow yet','Put the yellow cross on him and press LOCK, or set "Choosing the person" to Automatic.'];break;
+case 22:W=['Following nobody','Put the yellow cross on him and press LOCK, or set "Choosing the person" to Automatic.'];break;
 case 30:W=['You are driving','The joystick has the camera. Tracking takes over again 3 seconds after you let go.'];break;
 case 31:W=['Going to a preset','Tracking takes over again when the camera gets there.'];break;
 case 32:W=['Waiting: another camera is on air','The tracker sees the switcher\'s program, which is not the X70 right now, so it holds still. It looks again when the countdown ends.'];break;
@@ -280,6 +281,12 @@ case 50:W=['Tracking is off','The Face Tracker filter is switched off. The camer
 default:W=['Starting','Waiting for the first pictures and the camera\'s answer.']}
 var c='';if(t[5]&1)c='Picture '+(t[7]/10).toFixed(1)+'° wide · video delay '+t[8]+' ms · gear play '+(t[9]/100).toFixed(2)+'° ('+(t[5]&8?'measured from its own movement':'measured by the button')+')'+((t[5]&6)==6?'':'. Still learning: turn it one way and back once with the joystick.');
 return{h:W[0],d:W[1],c:c,lv:t[1],cd:(id==32||id==21)?cd:-1,pr:id==5?pr:-1,mv:id==11||id==12||id==13||id==14}}
+// who the camera follows, from the tracker's status flags (plugin: 32 Manual, 64 a LOCK just took, 128 a LOCK found
+// nobody): the same three states as the Face Tracker dock's LOCK button. c: g green, a amber, r red.
+function trkWho(t){if(!t||!t[0]||t[10]<0||t[10]>3000||t[0]<10||t[0]>=40)return null;var f=t[5],id=t[0];
+if(f&128)return{s:'LOCK found nobody',l:'LOCK found nobody in the picture. Turn the camera so the person is in it, then tap LOCK again.',c:'r'};
+if(f&32)return id==22?{s:'Following nobody',l:'Following nobody. Put the yellow cross on the person and tap LOCK.',c:'a',n:1}:{s:(f&64?'LOCKED ✓':'LOCKED'),l:'LOCKED on the person you chose. Only LOCK or Release changes that.',c:'g',k:1};
+return{s:'Automatic',l:'Automatic: following the biggest person on stage. LOCK to choose someone.',c:''}}
 function esc(x){return String(x).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 // ---- everything on the page follows the head's status
 function show(s){S=s;var mv=s.src;
@@ -287,7 +294,8 @@ var H=s.ust>0?['Updating…','']:!s.on?['Motors are off','b']:mv==1?['You are dr
 // the tracker's own words when it is talking (the head's own state wins while updating, motors off, or the page's stick)
 var T=(s.ust>0||!s.on||mv==1)?null:trkWords(s.ts);
 if(T)H=[T.h,['','t','j','b'][T.lv]||''];
-$('hero').innerHTML=esc(H[0])+(T&&T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'');$('hero').className=H[1]+(T?' lv'+(T.mv?' mv':''):'');
+var Wo=T?trkWho(s.ts):null;
+$('hero').innerHTML=esc(H[0])+(T&&T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'')+(Wo&&Wo.s!=H[0]?' <span class="who '+Wo.c+'">'+esc(Wo.s)+'</span>':'');$('hero').className=H[1]+(T?' lv'+(T.mv?' mv':''):'');
 $('sub').innerHTML=(T?'<span class="why">'+esc(T.d)+'</span>':'')+'<span class="n">Pan '+pos(0,s.pt)+' · Tilt '+pos(1,s.tt)+'</span>'+(T?'':mv==3?' · OBS is sending moves, ignored':s.trk&&s.obs&&mv==0?' · tracking is standing by':'');
 $('tb').hidden=!(T&&T.pr>=0);if(T&&T.pr>=0)$('tb').firstChild.style.width=T.pr+'%';
 $('cO').className='pi '+(s.obs?'ok':'');$('cJ').className='pi '+(s.jon?'ok':'');$('cW').className='pi '+(s.rssi>=-70?'ok':'wn');
@@ -433,6 +441,9 @@ label{display:block;margin:12px 0 2px;font-size:13px;color:#cfd6df}label b{float
 input[type=range]{width:100%}small{color:#8e98a7;display:block}
 input[type=text],input[type=password],input[type=number],select{width:100%;box-sizing:border-box;background:#161a21;color:#e8ecf1;border:1px solid #2a313c;border-radius:8px;padding:9px;font-size:16px;margin:2px 0 6px}
 .warn{color:#f2a93b;font-size:13px}.ok{color:#6fcf97}.hi{color:#f2a93b}.g3{display:grid;grid-template-columns:1fr;gap:0}details{margin-top:14px;background:#161a21;border-radius:10px;padding:8px 12px}summary{padding:6px 0}label i{font-style:normal;font-size:12px;margin-left:6px}#os{font-size:13px;color:#8e98a7;margin:6px 0}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}.two button:disabled{opacity:.45}.lit{background:#1c6b43;border-color:#4cd08a;font-weight:650}.wait{background:#5b4520;border-color:#ffb347;color:#ffe3b8}
+#who{margin:4px 0 6px;padding:9px 12px;border-radius:10px;border:1px solid #2a313c;background:#161a21;color:#cfd6df;font-size:14px}#who.g{background:#11291c;border-color:#2e6b48;color:#4cd08a}#who.a{background:#2a2113;border-color:#5b4520;color:#ffb347}#who.r{background:#2b1514;border-color:#6b2a25;color:#ff7a70}
+#lka{font-size:13px;margin:4px 0 2px;min-height:1em}#lka.g{color:#4cd08a}#lka.a{color:#ffb347}#lka.r{color:#ff7a70}
 #tk{margin:12px 0 4px;padding:11px 13px;border-radius:12px;border:1px solid #2a313c;background:#161a21;color:#8e98a7}
 #tk.g{background:#11291c;border-color:#2e6b48;color:#4cd08a}#tk.a{background:#2a2113;border-color:#5b4520;color:#ffb347}#tk.r{background:#2b1514;border-color:#6b2a25;color:#ff7a70}
 #tkh{font-weight:650;font-size:18px;line-height:1.2}#tkh::before{content:"";display:inline-block;width:.45em;height:.45em;border-radius:50%;background:currentColor;margin:0 .45em .1em 0;vertical-align:middle}
@@ -469,10 +480,11 @@ Password<input id="pw" type="password" autocomplete="off">
 <small>Once after installing, and again after moving the camera or changing the zoom a lot. Do it with the X70 on air and the stage behind the speaker in view.</small>
 <div id="calm" class="ok"></div>
 <h3>Who to follow</h3>
-<button id="lk" class="on">LOCK on the person at the yellow cross</button>
-<small>Aim the camera with the joystick so the person is on the yellow cross, then tap. The camera stays with that person and never picks anybody else by itself.</small>
-<button id="au2">Follow automatically again (the biggest person)</button>
-<div id="fm" class="warn"></div>
+<div id="who"></div>
+<div class="two"><button id="lk">LOCK</button><button id="rl">Release</button></div>
+<div id="lka"></div>
+<small>LOCK: aim the camera with the joystick so the person is on the yellow cross, then tap. The camera follows that person only, and waits for them if they leave the picture. Release: follow nobody; the camera holds until you tap LOCK.</small>
+<button id="au2">Follow automatically (the biggest person)</button>
 <h3>2. How the camera behaves</h3><div id="ch"></div><div id="sl" hidden></div>
 <details><summary>Exact numbers (used when a choice above is Custom)</summary><div id="sl2"></div>
 <button id="ix"></button><button id="iy"></button></details>
@@ -526,7 +538,7 @@ case 13:W=['Easing back to frame him','He has stood off-centre for a few seconds
 case 14:W=['Turning after him '+ar,'He walked out of the picture to the '+side+'. The camera turns that way for up to 2 seconds to find him.'];break;
 case 20:W=['Lost sight of him for a moment','The camera keeps the shot where he was and picks him up again as soon as he is seen.'];break;
 case 21:W=['Lost him: holding the shot',cd>=0?'If he is not seen again within '+cd+' s, the camera follows the biggest person on stage. To choose, put the yellow cross on him and press LOCK.':'Waiting for him to come back. To follow him again now, put the yellow cross on him and press LOCK.'];break;
-case 22:W=['Nobody to follow yet','Put the yellow cross on him and press LOCK, or set "Choosing the person" to Automatic.'];break;
+case 22:W=['Following nobody','Put the yellow cross on him and press LOCK, or set "Choosing the person" to Automatic.'];break;
 case 30:W=['You are driving','The joystick has the camera. Tracking takes over again 3 seconds after you let go.'];break;
 case 31:W=['Going to a preset','Tracking takes over again when the camera gets there.'];break;
 case 32:W=['Waiting: another camera is on air','The tracker sees the switcher\'s program, which is not the X70 right now, so it holds still. It looks again when the countdown ends.'];break;
@@ -538,7 +550,21 @@ default:W=['Starting','Waiting for the first pictures and the camera\'s answer.'
 var c='';if(t[5]&1)c='Picture '+(t[7]/10).toFixed(1)+'° wide · video delay '+t[8]+' ms · gear play '+(t[9]/100).toFixed(2)+'° ('+(t[5]&8?'measured from its own movement':'measured by the button')+')'+((t[5]&6)==6?'':'. Still learning: turn it one way and back once with the joystick.');
 return{h:W[0],d:W[1],c:c,lv:t[1],cd:(id==32||id==21)?cd:-1,pr:id==5?pr:-1,mv:id==11||id==12||id==13||id==14}}
 function esc(x){return String(x).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
-function trkShow(s){var T=trkWords(s.ts),k=$('tk');k.hidden=!T;if(!T)return;
+// who the camera follows, from the tracker's status flags (plugin: 32 Manual, 64 a LOCK just took, 128 a LOCK found
+// nobody): the same three states as the Face Tracker dock's LOCK button. c: g green, a amber, r red.
+function trkWho(t){if(!t||!t[0]||t[10]<0||t[10]>3000||t[0]<10||t[0]>=40)return null;var f=t[5],id=t[0];
+if(f&128)return{s:'LOCK found nobody',l:'LOCK found nobody in the picture. Turn the camera so the person is in it, then tap LOCK again.',c:'r'};
+if(f&32)return id==22?{s:'Following nobody',l:'Following nobody. Put the yellow cross on the person and tap LOCK.',c:'a',n:1}:{s:(f&64?'LOCKED ✓':'LOCKED'),l:'LOCKED on the person you chose. Only LOCK or Release changes that.',c:'g',k:1};
+return{s:'Automatic',l:'Automatic: following the biggest person on stage. LOCK to choose someone.',c:''}}
+// the answer to a LOCK tapped here: Locking..., then LOCKED or why not, from the tracker's flags
+var LK=0,FT=0,AT=0;function ans(t,c){$('lka').textContent=t;$('lka').className=c||'';clearTimeout(AT);AT=setTimeout(function(){$('lka').textContent=''},12000)}
+function fast(){var n=0;clearInterval(FT);FT=setInterval(function(){q('/s');if(++n>15)clearInterval(FT)},400)}
+function whoShow(s){var w=trkWho(s.ts),e=$('who'),l=$('lk'),r=$('rl');
+if(w){e.textContent=w.l;e.className=w.c}else{e.textContent=FS.follow_mode=='manual'?'Manual: staying on the person you locked.':FS.follow_mode?'Automatic: following the biggest person in the search area.':'';e.className=''}
+l.textContent=LK?'Locking…':w&&w.k?'LOCKED ✓':'LOCK';l.className=LK?'wait':w&&w.k?'lit':'';r.disabled=!!(w&&w.n);r.textContent=w&&w.n?'Released':'Release';
+if(LK&&s.ts){var f=s.ts[5];if(f&64){LK=0;ans('LOCKED on the person at the yellow cross.','g')}else if(f&128){LK=0;ans('That LOCK did not take: nobody was in the picture.','r')}else if(Date.now()-LK>7000){LK=0;ans('No answer from the tracker. Is the X70\'s picture showing in OBS?','r')}
+if(!LK)whoShow(s)}}
+function trkShow(s){whoShow(s);var T=trkWords(s.ts),k=$('tk');k.hidden=!T;if(!T)return;
 k.className=(['','g','a','r'][T.lv]||'')+(T.mv?' mv':'');$('tkh').innerHTML=esc(T.h)+(T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'');
 $('tkd').textContent=T.d;$('tkc').textContent=T.c;$('tkc').hidden=!T.c;$('tkb').hidden=T.pr<0;if(T.pr>=0)$('tkb').firstChild.style.width=T.pr+'%'}
 function head(s){H=s;trkShow(s);var w='';if(!(s.gp>0)||!(s.gt>0))w='Gear ratios are not set on the head page, so tracking speeds are not calibrated. ';
@@ -589,10 +615,11 @@ function fmt(p,v){return(+v).toFixed(p[4]<0.1?2:(p[4]<1?1:0))+p[5]}
 function good(p){if(p[0]=='Kp_x_db')return[KP-5,KP+3];if(p[0]=='Kp_y_db')return[KP-8,KP];return[p[6],p[7]]}
 function note(p,v){var g=good(p),t=v<g[0]?p[8]:v>g[1]?p[9]:'';return t?'<i class="hi">'+t+'</i>':'<i class="ok">good</i>'}
 function base(){var fov=+$('shot').value,s=+(H.tsc||0.2);return Math.max(25,Math.min(77,Math.round(20*Math.log10(fov*0.75*FPS/s))))}
-function fmode(){$('fm').textContent=FS.follow_mode=='manual'?'Manual: staying on the person you locked.':'Automatic: following the biggest person in the search area.'}
+function fmode(){if(!trkWho(H.ts))whoShow(H)}
 $('cal').onclick=function(){setv('calibrate_request',Date.now()%1000000000);$('calm').textContent='Calibrating: the camera moves for about 10 s. The status at the top of this page shows how far it is.'};
-$('lk').onclick=function(){setv('follow_mode','manual');setv('lock_request',Date.now()%1000000000);fmode();os('Lock sent. The green box should now be on that person.')};
-$('au2').onclick=function(){setv('follow_mode','auto');fmode()};
+$('lk').onclick=function(){if(!SRC){ans('Connect to OBS first (above).','r');return}setv('follow_mode','manual');setv('lock_request',Date.now()%1000000000);fmode();LK=Date.now();ans('Locking: taking the person nearest the yellow cross\u2026','a');whoShow(H);fast()};
+$('rl').onclick=function(){if(!SRC){ans('Connect to OBS first (above).','r');return}setv('follow_mode','manual');setv('release_request',Date.now()%1000000000);fmode();LK=0;ans('Released: the camera follows nobody until you tap LOCK.','a');fast()};
+$('au2').onclick=function(){setv('follow_mode','auto');fmode();ans('Automatic: the biggest person on stage is followed.','g');fast()};
 var TAB={headroom:{head_top_pct:{tight:18,normal:25,generous:32}},lead:{lead_pct:{off:0,some:5,more:9}},sensitivity:{zone_w_pct:{high:12,medium:20,low:32},zone_h_pct:{high:12,medium:20,low:28}},seats:{search_b_pct:{none:0,low:15,medium:28,high:40}}};
 function pairOf(k){for(var c in TAB)if(TAB[c][k])return c;return null}
 function setv(k,v){FS[k]=v;clearTimeout(tm[k]);tm[k]=setTimeout(function(){var o={};o[k]=v;req('SetSourceFilterSettings',{sourceName:SRC,filterName:FLT,filterSettings:o,overlay:true}).catch(function(e){os('OBS error: '+e)})},120)}
