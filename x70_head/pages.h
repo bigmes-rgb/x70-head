@@ -257,8 +257,8 @@ h.push(s.lat>s.fw&&s.fw>0?['wn','Update available: build '+s.lat,'Software, belo
 // src/x70-status.cpp, keyed by the same numbers: keep the two in step. Returns null when there is none, or it is old.
 function trkWords(t){if(!t||!t[0]||t[10]<0||t[10]>3000)return null;var id=t[0],L=t[2]==1,side=L?'left':'right',ar=L?'←':'→',cd=t[3]<255?t[3]:-1,pr=t[4]<255?t[4]:-1,W;
 switch(id){
-case 1:W=['No camera connection','OBS cannot reach the camera. Check that the X70 head has power and is on the Wi-Fi, and the address under "Camera connection".'];break;
-case 2:W=['Update the head for the new tracking','The head runs older software, so the earlier tracking is in use. On the head\'s page: System, Update both now.'];break;
+case 1:W=['No camera connection','OBS cannot reach the camera. Check that the X70 head has power and is on the Wi-Fi, and the address under "5. Connection to the head" in the filter\'s properties.'];break;
+case 2:W=['Update the head for the new tracking','The head runs older software, so the earlier tracking is in use. On the head\'s page: System, Update both.'];break;
 case 3:W=['The head is not set up yet','It does not know its gear ratios, so it cannot turn by exact degrees. Run the guided setup on the head\'s page.'];break;
 case 4:W=['Getting to know the camera','With the X70 on air, move it slowly a few degrees with the joystick and back, or press Calibrate now. The earlier tracking follows him until then.'];break;
 case 5:W=['Calibrating: '+Math.max(0,pr)+'%','The camera turns a few degrees and comes back (about 10 seconds). Keep people from walking through the picture.'];break;
@@ -275,7 +275,7 @@ case 30:W=['You are driving','The joystick has the camera. Tracking takes over a
 case 31:W=['Going to a preset','Tracking takes over again when the camera gets there.'];break;
 case 32:W=['Waiting: another camera is on air','The tracker sees the switcher\'s program, which is not the X70 right now, so it holds still. It looks again when the countdown ends.'];break;
 case 33:W=['Paused','Tracking is paused. Press Resume in the Face Tracker dock to carry on.'];break;
-case 40:W=['Tracking is blocked','The CW/CCW button on the joystick box, or the head\'s page, has tracking switched off. The joystick still works.'];break;
+case 40:W=['Tracking is blocked','The CW/CCW switch on the joystick box, "Follow the presenter" in the X70 Head window, or the head\'s page has tracking switched off. The joystick still works.'];break;
 case 41:W=['The motors are off','Switch the motors on, on the head\'s page.'];break;
 case 50:W=['Tracking is off','The Face Tracker filter is switched off. The camera stays where it is.'];break;
 default:W=['Starting','Waiting for the first pictures and the camera\'s answer.']}
@@ -525,8 +525,8 @@ function q(u){return fetch(u).then(function(r){return r.json()}).then(head).catc
 // src/x70-status.cpp, keyed by the same numbers: keep the two in step. Returns null when there is none, or it is old.
 function trkWords(t){if(!t||!t[0]||t[10]<0||t[10]>3000)return null;var id=t[0],L=t[2]==1,side=L?'left':'right',ar=L?'←':'→',cd=t[3]<255?t[3]:-1,pr=t[4]<255?t[4]:-1,W;
 switch(id){
-case 1:W=['No camera connection','OBS cannot reach the camera. Check that the X70 head has power and is on the Wi-Fi, and the address under "Camera connection".'];break;
-case 2:W=['Update the head for the new tracking','The head runs older software, so the earlier tracking is in use. On the head\'s page: System, Update both now.'];break;
+case 1:W=['No camera connection','OBS cannot reach the camera. Check that the X70 head has power and is on the Wi-Fi, and the address under "5. Connection to the head" in the filter\'s properties.'];break;
+case 2:W=['Update the head for the new tracking','The head runs older software, so the earlier tracking is in use. On the head\'s page: System, Update both.'];break;
 case 3:W=['The head is not set up yet','It does not know its gear ratios, so it cannot turn by exact degrees. Run the guided setup on the head\'s page.'];break;
 case 4:W=['Getting to know the camera','With the X70 on air, move it slowly a few degrees with the joystick and back, or press Calibrate now. The earlier tracking follows him until then.'];break;
 case 5:W=['Calibrating: '+Math.max(0,pr)+'%','The camera turns a few degrees and comes back (about 10 seconds). Keep people from walking through the picture.'];break;
@@ -543,7 +543,7 @@ case 30:W=['You are driving','The joystick has the camera. Tracking takes over a
 case 31:W=['Going to a preset','Tracking takes over again when the camera gets there.'];break;
 case 32:W=['Waiting: another camera is on air','The tracker sees the switcher\'s program, which is not the X70 right now, so it holds still. It looks again when the countdown ends.'];break;
 case 33:W=['Paused','Tracking is paused. Press Resume in the Face Tracker dock to carry on.'];break;
-case 40:W=['Tracking is blocked','The CW/CCW button on the joystick box, or the head\'s page, has tracking switched off. The joystick still works.'];break;
+case 40:W=['Tracking is blocked','The CW/CCW switch on the joystick box, "Follow the presenter" in the X70 Head window, or the head\'s page has tracking switched off. The joystick still works.'];break;
 case 41:W=['The motors are off','Switch the motors on, on the head\'s page.'];break;
 case 50:W=['Tracking is off','The Face Tracker filter is switched off. The camera stays where it is.'];break;
 default:W=['Starting','Waiting for the first pictures and the camera\'s answer.']}
