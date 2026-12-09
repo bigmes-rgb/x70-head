@@ -153,6 +153,29 @@ bool joinSavedWifi() {                         // two remembered networks: joins
   }
   return false;
 }
+// No Wi-Fi at power-up (a router switched on with the box can take a minute or two longer to start): the box keeps
+// its own network X70-Joystick up and tries the saved networks again every 25 s, each try up to 15 s, taking turns
+// when there are two. Never while a phone is on X70-Joystick: a try makes the radio hop channels, which would cut it
+// off. Once joined, X70-Joystick is switched off and the box runs as if it had joined at power-up. Never waits.
+const uint32_t WIFI_RETRY_MS = 25000, WIFI_TRY_MS = 15000;
+void wifiRetry(uint32_t now) {
+  static uint32_t tryStart = now; static int turn = 0;
+  const wifi_mode_t m = WiFi.getMode();
+  if (!apMode || (m != WIFI_AP && m != WIFI_AP_STA) || (!wifiSsid.length() && !wifiSsid2.length())) return;
+  if (m == WIFI_AP_STA) {                                                  // a try is running
+    if (WiFi.status() == WL_CONNECTED) {
+      WiFi.mode(WIFI_STA); apMode = false;
+      Serial.printf("Wi-Fi joined %lu s after power-up. Box page: http://%s  (or http://x70joystick.local)\n", (unsigned long)(now / 1000), WiFi.localIP().toString().c_str());
+    } else if (WiFi.softAPgetStationNum() > 0 || now - tryStart > WIFI_TRY_MS) { WiFi.disconnect(); WiFi.mode(WIFI_AP); }
+    return;
+  }
+  if (WiFi.softAPgetStationNum() > 0 || now - tryStart < WIFI_RETRY_MS) return;
+  const bool second = !wifiSsid.length() || (wifiSsid2.length() && (turn++ & 1));
+  tryStart = now;
+  Serial.printf("Trying Wi-Fi \"%s\" again\n", second ? wifiSsid2.c_str() : wifiSsid.c_str());
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(second ? wifiSsid2.c_str() : wifiSsid.c_str(), second ? wifiPass2.c_str() : wifiPass.c_str());
+}
 
 // A new build is kept only once it runs: after an update it is on trial, and if it crashes, hangs or loses power before
 // it is kept, the next start-up goes back to the build before it by itself. Kept after a minute of normal running with
@@ -288,6 +311,7 @@ void loop() {
   uint32_t now = millis();
   ArduinoOTA.handle();
   web.handleClient();
+  wifiRetry(now);
   bool wifi = !apMode && WiFi.status() == WL_CONNECTED;
   digitalWrite(PIN_LED, wifi ? HIGH : (now / (apMode ? 120 : 300)) % 2);   // slow blink = looking for Wi-Fi, fast blink = setup mode
   if (!apMode && !wifi && now - lastTry > 8000) { lastTry = now; WiFi.reconnect(); }

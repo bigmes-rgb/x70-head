@@ -979,6 +979,30 @@ bool joinSavedWifi() {                         // two remembered networks: joins
   }
   return false;
 }
+// No Wi-Fi at power-up (a router or access point switched on with the head can take a minute or two longer to start):
+// the head keeps its own network X70-Head up and tries the saved networks again every 25 s, each try up to 15 s,
+// taking turns when there are two. Never while a phone or the joystick box is on X70-Head: a try makes the radio hop
+// channels, which would cut them off. Once joined, X70-Head is switched off and the head runs as if it had joined at
+// power-up. Never waits: it only starts or ends a try.
+const uint32_t WIFI_RETRY_MS = 25000, WIFI_TRY_MS = 15000;
+void wifiRetry(uint32_t now) {
+  static uint32_t tryStart = now; static int turn = 0;
+  const wifi_mode_t m = WiFi.getMode();
+  if ((m != WIFI_AP && m != WIFI_AP_STA) || (!wifiSsid.length() && !wifiSsid2.length())) return;
+  if (m == WIFI_AP_STA) {                                                  // a try is running
+    if (WiFi.status() == WL_CONNECTED) {
+      WiFi.mode(WIFI_STA); radioAwake();
+      ev("Wi-Fi joined %lu s after power-up, %s; X70-Head off", (unsigned long)(now / 1000), WiFi.localIP().toString().c_str());
+    } else if (WiFi.softAPgetStationNum() > 0 || now - tryStart > WIFI_TRY_MS) { WiFi.disconnect(); WiFi.mode(WIFI_AP); }
+    return;
+  }
+  if (WiFi.softAPgetStationNum() > 0 || now - tryStart < WIFI_RETRY_MS) return;
+  const bool second = !wifiSsid.length() || (wifiSsid2.length() && (turn++ & 1));
+  tryStart = now;
+  Serial.printf("Trying Wi-Fi \"%s\" again\n", second ? wifiSsid2.c_str() : wifiSsid.c_str());
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(second ? wifiSsid2.c_str() : wifiSsid.c_str(), second ? wifiPass2.c_str() : wifiPass.c_str());
+}
 
 // ---------------- start-up ----------------
 void controlTask(void *);
@@ -1009,7 +1033,8 @@ void setup() {
 
   WiFi.setHostname("x70head");
   bool joined = joinSavedWifi();
-  if (joined) ev("Wi-Fi joined, address %s", WiFi.localIP().toString().c_str()); else ev("no Wi-Fi: own network X70-Head started");
+  if (joined) ev("Wi-Fi joined, address %s", WiFi.localIP().toString().c_str());
+  else ev("%s", wifiSsid.length() || wifiSsid2.length() ? "no Wi-Fi: own network X70-Head started, trying again every 25 s" : "no Wi-Fi saved: own network X70-Head started");
   if (joined) {
     Serial.printf("\nConnected. Joystick page: http://%s   (or http://x70head.local)\n", WiFi.localIP().toString().c_str());
     Serial.printf("OBS: VISCA over TCP port 5678, or VISCA over IP (UDP) port 52381, address %s\n", WiFi.localIP().toString().c_str());
@@ -1079,6 +1104,7 @@ void loop() {
     otaKeep("ran normally for a minute");
   web.handleClient();
   ArduinoOTA.handle();
+  wifiRetry(now);
   // Automatic updates: look at GitHub every 10 minutes, but only while nothing is happening
   // (no joystick or OBS command and no movement for 5 minutes, or the first minutes after power-up).
   static uint32_t lastCheck = 0, lastJoyNudge = 0;
