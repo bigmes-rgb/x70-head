@@ -45,6 +45,8 @@ const char *DEFAULT_PASS = "x70head123";   // device password until you change i
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 #include <TMCStepper.h>
 #include <FastAccelStepper.h>
 #include "x70_motion_profile.h"
@@ -261,6 +263,34 @@ void ev(const char *fmt, ...) {
   Serial.println(evBuf[evHead]);
   evHead = (evHead + 1) % NEV; if (evCount < NEV) evCount++;
   if (evLock) xSemaphoreGive(evLock);
+}
+
+// ---------------- a new build is kept only once it runs ----------------
+// After an update the new build is on trial. If it crashes, hangs or loses power before it is kept, the next start-up
+// goes back to the build before it by itself (the head holds both). It is kept once it has run for a minute with its
+// movement task going round and a Wi-Fi up (the church's or its own), and always just before a restart or another
+// update: either would otherwise undo it.
+bool otaTrial = false;
+extern "C" bool verifyRollbackLater() { return true; }   // the start-up code leaves the keeping to otaKeep()
+void otaKeep(const char *why) {
+  if (!otaTrial) return;
+  otaTrial = false;
+  esp_err_t e = esp_ota_mark_app_valid_cancel_rollback();
+  ev("build %d kept: %s%s", FW_BUILD, why, e == ESP_OK ? "" : " (could not record it)");
+}
+// At start-up: is this build on trial, or was a new build just undone? The undone one is named once (by its
+// fingerprint), in the event log and on the page.
+void otaStart() {
+  const esp_partition_t *run = esp_ota_get_running_partition(), *bad = esp_ota_get_last_invalid_partition();
+  esp_ota_img_states_t st; esp_app_desc_t d;
+  otaTrial = run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+  if (otaTrial) { ev("new build %d on trial: kept after a minute of normal running", FW_BUILD); return; }
+  if (!bad || esp_ota_get_partition_description(bad, &d) != ESP_OK) return;
+  char id[17]; for (int i = 0; i < 8; i++) snprintf(id + 2 * i, 3, "%02x", d.app_elf_sha256[i]);
+  if (prefs.getString("otabad", "") == id) return;
+  prefs.putString("otabad", id);
+  ev("UPDATE UNDONE: the new build stopped in its first minute, back on build %d", FW_BUILD);
+  prefs.putString("updmsg", String("The new build stopped in its first minute (a crash, or the power went off), so the head went back to build ") + FW_BUILD + ". Update again to retry.");
 }
 bool driversDown = false;                // true while a driver is not answering (no 12 V)
 unsigned long lastDrvCheck = 0;
@@ -667,6 +697,8 @@ void broadcastText(const char *msg, int port) {
 // Updates install in a clean restart: the head comes back up with only Wi-Fi and its page running,
 // so the download has the whole memory and network to itself, and the page can show live progress.
 void requestUpdateRestart() {
+  otaKeep("an update starts");                 // a restart on trial would undo this build instead. (Never once the new
+                                               // build is written: keeping then would keep that one, untried.)
   for (Axis *x : AX) if (x->st) { long p = x->st->getCurrentPosition(); if (p != x->saved) { x->saved = p; prefs.putLong(k(*x, "pos").c_str(), p); } }
   prefs.putBool("upd", true);
   delay(400);
@@ -917,7 +949,7 @@ void webSetup() {
     String note = "Still not back? If you moved it to a different Wi-Fi, put this phone or PC on that Wi-Fi and open x70head.local. If the name or password was wrong, join the Wi-Fi called X70-Head and open 192.168.4.1/wifi to correct it.";
     String head = joyHere ? "Saved on the head and the joystick box. Both are restarting" : "Saved on the head only (joystick box not switched on). Restarting";
     web.send(200, "text/html", waitPage(head.c_str(), note.c_str(), "/s", 45));
-    delay(800); setMotors(false); ESP.restart();
+    delay(800); setMotors(false); otaKeep("restart for new Wi-Fi details"); ESP.restart();
   });
   webUpdater.setup(&web, "/update", "admin", devPass.c_str());   // upload a .bin from any browser
   web.begin();
@@ -960,6 +992,7 @@ void setup() {
   { static const char *why[] = {"unknown", "power-up", "external reset", "restart by the firmware", "CRASH (panic)", "CRASH (watchdog)", "CRASH (watchdog)", "CRASH (watchdog)", "deep sleep", "POWER DIP (brown-out)", "SDIO"};
     int r = (int)esp_reset_reason(); ev("started, build %d: %s", FW_BUILD, r >= 0 && r <= 10 ? why[r] : "unknown"); }
   loadAll();
+  otaStart();
 
   for (Axis *x : AX) {
     x->found = x->drv->version() == 0x21;
@@ -992,7 +1025,8 @@ void setup() {
   if (updMode) { webSetup(); xTaskCreate(updateTask, "update", 16384, NULL, 1, NULL); return; }
   ArduinoOTA.setHostname("x70head");                     // also starts the x70head.local name
   ArduinoOTA.setPassword(devPass.c_str());
-  ArduinoOTA.onStart([]() { stopAll(); for (Axis *x : AX) if (x->st) x->st->forceStop(); });   // stand still while updating
+  ArduinoOTA.onStart([]() { stopAll(); for (Axis *x : AX) if (x->st) x->st->forceStop(); otaKeep("an update starts"); });   // stand still while updating
+  Update.onProgress([](size_t done, size_t) { if (done == 0) otaKeep("an update starts"); });   // a .bin uploaded on /update
   ArduinoOTA.begin();
   webSetup();
   viscaTcp.begin();
@@ -1040,6 +1074,9 @@ void loop() {
   { static bool stalled = false; bool st = ctlAliveMs != 0 && (int32_t)(now - ctlAliveMs) > 500;
     if (st && !stalled) { for (Axis *x : AX) if (x->st && x->st->isRunning()) x->st->forceStop(); ev("MOVEMENT TASK STALLED: motors stopped"); }
     stalled = st; }
+  // A new build on trial is kept after a minute with the movement task going round and a Wi-Fi up.
+  if (otaTrial && now > 60000UL && ctlAliveMs != 0 && (int32_t)(now - ctlAliveMs) < 500 && (WiFi.status() == WL_CONNECTED || (WiFi.getMode() & WIFI_AP)))
+    otaKeep("ran normally for a minute");
   web.handleClient();
   ArduinoOTA.handle();
   // Automatic updates: look at GitHub every 10 minutes, but only while nothing is happening

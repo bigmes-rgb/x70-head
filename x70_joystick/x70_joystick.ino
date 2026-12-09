@@ -42,6 +42,8 @@ const char *DEFAULT_PASS = "x70head123";   // device password until you change i
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 
 const int PIN_A = 34;        // blue  (top sensor)
 const int PIN_B = 35;        // green (side sensor)
@@ -152,6 +154,30 @@ bool joinSavedWifi() {                         // two remembered networks: joins
   return false;
 }
 
+// A new build is kept only once it runs: after an update it is on trial, and if it crashes, hangs or loses power before
+// it is kept, the next start-up goes back to the build before it by itself. Kept after a minute of normal running with
+// a Wi-Fi up (the church's or its own), and always just before a restart or another update (either would undo it).
+bool otaTrial = false;
+extern "C" bool verifyRollbackLater() { return true; }   // the start-up code leaves the keeping to otaKeep()
+void otaKeep(const char *why) {
+  if (!otaTrial) return;
+  otaTrial = false;
+  esp_err_t e = esp_ota_mark_app_valid_cancel_rollback();
+  Serial.printf("Build %d kept: %s%s\n", FW_BUILD, why, e == ESP_OK ? "" : " (could not record it)");
+}
+void otaStart() {                              // on trial now? Or was a new build just undone (said once, on the box page)?
+  const esp_partition_t *run = esp_ota_get_running_partition(), *bad = esp_ota_get_last_invalid_partition();
+  esp_ota_img_states_t st; esp_app_desc_t d;
+  otaTrial = run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+  if (otaTrial) { Serial.printf("New build %d on trial: kept after a minute of normal running\n", FW_BUILD); return; }
+  if (!bad || esp_ota_get_partition_description(bad, &d) != ESP_OK) return;
+  char id[17]; for (int i = 0; i < 8; i++) snprintf(id + 2 * i, 3, "%02x", d.app_elf_sha256[i]);
+  if (prefs.getString("otabad", "") == id) return;
+  prefs.putString("otabad", id);
+  fwMsg = String("The new build stopped in its first minute (a crash, or the power went off), so the box went back to build ") + FW_BUILD + ".";
+  Serial.println(fwMsg);
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED, OUTPUT);
@@ -159,6 +185,7 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_A, ADC_11db); analogSetPinAttenuation(PIN_B, ADC_11db);
   prefs.begin("x70joy", false);
+  otaStart();
   loadSpan(A); loadSpan(B);
   delay(800);
   long ca = 0, cb = 0; for (int i = 0; i < 20; i++) { ca += readAvg(PIN_A); cb += readAvg(PIN_B); delay(20); }
@@ -194,6 +221,8 @@ void setup() {
   } else Serial.printf("Connected. Box page: http://%s  (or http://x70joystick.local)\n", WiFi.localIP().toString().c_str());
   ArduinoOTA.setHostname("x70joystick");
   ArduinoOTA.setPassword(devPass.c_str());
+  ArduinoOTA.onStart([]() { otaKeep("an update starts"); });
+  Update.onProgress([](size_t done, size_t) { if (done == 0) otaKeep("an update starts"); });   // a .bin uploaded on /update
   ArduinoOTA.begin();
   cmdUdp.begin(52379);
   web.on("/", []() {
@@ -236,7 +265,7 @@ void setup() {
     if (web.hasArg("s2")) { prefs.putString("ssid2", s2); if (p2.length() || s2 != wifiSsid2) prefs.putString("wpass2", p2); }   // empty name = forget network 2
     if (d.length() >= 8) prefs.putString("dpass", d);
     web.send(200, "text/html", waitPage("Saved. The joystick box is restarting", "Still not back? If you moved it to a different Wi-Fi, put this phone or PC on that Wi-Fi and open x70joystick.local. If the name or password was wrong, join the Wi-Fi called X70-Joystick and open 192.168.4.1 to correct it.", "/", 45));
-    delay(800); ESP.restart();
+    delay(800); otaKeep("restart for new Wi-Fi details"); ESP.restart();
   });
   web.on("/fwgo", []() { updateRequested = true; web.send(200, "text/html", waitPage("Updating the joystick box", "This is taking longer than normal. Leave it powered, then open x70joystick.local again.", "/", 150)); });
   webUpdater.setup(&web, "/update", "admin", devPass.c_str());
@@ -244,6 +273,7 @@ void setup() {
 }
 
 void selfUpdate() {                            // downloads and installs the newest joystick firmware, then restarts
+  otaKeep("an update starts");                 // never once the new build is written: that would keep it untried
   WiFiClientSecure c; c.setInsecure();
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   httpUpdate.rebootOnUpdate(true);
@@ -289,7 +319,8 @@ void loop() {
     IPAddress ip = MDNS.queryHost("x70head", 1500);
     if (ip[0] != 0) { headIP = ip; Serial.printf("Found the head by name at %s\n", ip.toString().c_str()); }
   }
-  if (wifiRestartAt != 0 && (int32_t)(now - wifiRestartAt) >= 0) ESP.restart();
+  if (wifiRestartAt != 0 && (int32_t)(now - wifiRestartAt) >= 0) { otaKeep("restart for new Wi-Fi details"); ESP.restart(); }
+  if (otaTrial && now > 60000UL && (wifi || apMode)) otaKeep("ran normally for a minute");
   if (updateRequested && wifi) { updateRequested = false; selfUpdate(); }
 
   if (now - lastSend >= 25) {                                     // 40 times a second, for a quick response
