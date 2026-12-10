@@ -50,6 +50,7 @@ const char *DEFAULT_PASS = "x70head123";   // device password until you change i
 #include <TMCStepper.h>
 #include <FastAccelStepper.h>
 #include "x70_motion_profile.h"
+#include "x70_joystick_feel.h"   // how the sticks drive the head (page, OBS window, joystick box); tested on a PC
 
 // ---- pins (soldering map v3) ----
 const int EN_PIN    = 27;  // both drivers' EN. HIGH = motors off (the 10k holds it HIGH at start-up)
@@ -70,6 +71,7 @@ const float    SLOW_CAP_RPM   = 20;    // top motor speed while an axis has no t
 const float    STOP_TIME      = 0.5f;  // seconds to brake from top speed when coming up to a limit
 const uint32_t MANUAL_HOLD_MS = 3000;  // joystick beats face tracking for this long after you let go
 const uint32_t DEADMAN_MS     = 600;   // joystick page gone quiet -> stop
+const float    JOY_BOX_DEAD   = 0.09f; // joystick box: a reading below this is the stick at rest (JOY_DEAD in the box, the same)
 const uint32_t VISCA_DEADMAN_MS = 3000; // OBS / tracker gone quiet while it had the head moving -> stop
 const uint32_t V2_DEADMAN_MS = 600;     // the same for protocol 2, which sends 25-50 commands a second -> ease to a stop
 const uint32_t FINE_DEADMAN_MS = 1500;  // the same for exact speeds (06 7E): repeated every 0.4 s, or after a reply wait of up to 0.7 s
@@ -175,6 +177,17 @@ float sgn(const Axis &x) { return x.invert ? -1.0f : 1.0f; }
 bool  limited(const Axis &x) { return x.hasLo && x.hasHi; }
 float capSps(const Axis &x) { return (limited(x) ? maxRpm : fminf(maxRpm, SLOW_CAP_RPM)) / 60.0f * STEPS_PER_TURN; }
 float stepsToDeg(const Axis &x, long s) { return x.gear > 0 ? s / STEPS_PER_TURN / x.gear * 360.0f : 0; }
+// ---- joystick feel (x70_joystick_feel.h): with the gears known, full stick = joystick speed x 2 picture widths a second
+float joyWidthKept = 0;                  // the picture width last measured by the tracker, degrees (saved; 0 = none yet)
+// The picture width the sticks work in, degrees: the tracker's (status 8x 01 7E 04) while it is fresh and calibrated,
+// else the one remembered, else 9. source: 2 the tracker's now, 1 remembered, 0 the default.
+float joyWidthDeg(int *source = nullptr) {
+  const bool fresh = trkStatMs != 0 && (int32_t)(millis() - trkStatMs) < 5000 && (trkStat[5] & 1);
+  return x70joy::width_deg(trkStat[7] / 10.0f, fresh, joyWidthKept, source);
+}
+float stepsPerDeg(const Axis &x) { return x.gear * STEPS_PER_TURN / 360.0f; }
+// Full-stick speed, motor steps/s (still capped by capSps). Gears not known: as before, a share of the top speed.
+float joyTopSps(const Axis &x) { return x.gear > 0 ? x70joy::top_widths(joyScale) * joyWidthDeg() * stepsPerDeg(x) : maxSps() * joyScale; }
 
 // ---------------- saved settings ----------------
 String k(const Axis &x, const char *what) { String s; s += x.key; s += what; return s; }
@@ -182,6 +195,7 @@ void loadAll() {
   prefs.begin("x70head", false);
   setupDone = prefs.getInt("sd", 0);
   joyScale = prefs.getFloat("jsc", 0.5f); maxRpm = prefs.getFloat("max", 120); ramp = prefs.getFloat("ramp", 1.0f);
+  joyWidthKept = prefs.getFloat("jfov", 0);
   trackScale = prefs.getFloat("tsc", 0.2f); trackRamp = prefs.getFloat("tramp", 0.5f);
   wifiSsid = prefs.getString("ssid", ""); wifiPass = prefs.getString("wpass", ""); wifiSsid2 = prefs.getString("ssid2", ""); wifiPass2 = prefs.getString("wpass2", ""); devPass = prefs.getString("dpass", DEFAULT_PASS);
   autoUpdate = prefs.getBool("auto2", false);   // a new key: heads that had it on from older builds start with it off
@@ -398,6 +412,12 @@ void motionTick(float dt) {
       x70::profile_state ps; ps.v = x.v; ps.a = x.a;
       x70::profile_step(ps, target, L, dt);
       x.v = ps.v; x.a = ps.a;
+    } else if (!x.trk && x.gear > 0) {
+      // Joystick moves (x70_joystick_feel.h): the same critically damped follow, with its jerk limited too and its
+      // limits in picture widths, so the speed always builds up and dies away in a soft S, however hard the stick is
+      // thrown over or let go, or the stick goes quiet (deadman). Gears not known: the older easing below, as before.
+      const float width = joyWidthDeg() * stepsPerDeg(x);                                       // steps/s for one picture width a second
+      x70joy::follow(x.v, x.a, target, x70joy::make_limits(x70joy::top_widths(joyScale) * width, width, ramp), dt);
     } else {
       // critically damped follow: eases in and eases out, and copes with a target that keeps changing (face tracking)
       float w = 4.74f / (x.trk ? trackRamp : ramp);                                              // reaches 95 % of the new speed in 'ramp' seconds
@@ -740,8 +760,14 @@ void tellJoystick(const char *msg) {          // straight to the box if its addr
 
 // ---------------- joystick input (page and joystick box) ----------------
 void joyInput(float x, float y, int who) {              // x, y from -1 to 1; who: 0 = the page, 1 = the joystick box
-  auto curve = [](float u) { float m = fabsf(u); if (m < 0.06f) return 0.0f; m = (m - 0.06f) / 0.94f; return (u < 0 ? -1.0f : 1.0f) * m * m; };   // even build-up: fine near the middle without a sudden surge at the end of the stick's travel
-  stickCmd[who][0] = curve(constrain(x, -1.0f, 1.0f)) * maxSps() * joyScale; stickCmd[who][1] = curve(constrain(y, -1.0f, 1.0f)) * maxSps() * joyScale;
+  // A box reading inside the box's dead band is its stick at rest: it moves nothing and does not hold off face tracking
+  // (a stick resting a little off centre used to keep "joystick in hand" for good).
+  const float dead = who == 1 ? JOY_BOX_DEAD : 0.06f;
+  // Gears known: the softer curve of x70_joystick_feel.h, starting at 0 at the dead band's edge, full stick in picture
+  // widths a second. Not known: the older square curve, a share of the top speed.
+  auto curve = [dead](float u) { float m = fabsf(u); if (m < dead) return 0.0f; m = (m - 0.06f) / 0.94f; return (u < 0 ? -1.0f : 1.0f) * m * m; };
+  const float u[2] = {constrain(x, -1.0f, 1.0f), constrain(y, -1.0f, 1.0f)};
+  for (int i = 0; i < 2; i++) stickCmd[who][i] = AX[i]->gear > 0 ? x70joy::shape(u[i], dead) * joyTopSps(*AX[i]) : curve(u[i]) * maxSps() * joyScale;
   stickMs[who] = lastWebMs = millis(); stickCount[who]++;
   if (stickCmd[who][0] != 0 || stickCmd[who][1] != 0) { manualUntil = lastWebMs + MANUAL_HOLD_MS; lastInputMs = lastWebMs; }
 }
@@ -792,11 +818,12 @@ void sendStatus() {
   else if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0 || pan.going || tilt.going) && (int32_t)(manualUntil - now) <= 0) src = 2;
   if (src == 0 && !trackingOn && viscaLastMs != 0 && now - viscaLastMs < 2000) src = 3;   // OBS is talking but blocked
   long pp = pan.st ? (long)(pan.st->getCurrentPosition() * sgn(pan)) : 0, tp = tilt.st ? (long)(tilt.st->getCurrentPosition() * sgn(tilt)) : 0;
+  int jws = 0; const float jw = joyWidthDeg(&jws);
   static char b[2600]; String ipS = WiFi.localIP().toString(), jipS = (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyIP.toString() : String("");
   snprintf(b, sizeof b,
     "{\"on\":%d,\"trk\":%d,\"src\":%d,\"pd\":%.2f,\"td\":%.2f,\"pt\":%.3f,\"tt\":%.3f,\"gp\":%.2f,\"gt\":%.2f,\"pl\":%d,\"tl\":%d,\"dp\":%d,\"dt\":%d,"
     "\"max\":%d,\"ramp\":%.1f,\"tsc\":%.2f,\"tramp\":%.1f,\"rssi\":%d,\"ps\":[%d,%d,%d,%d,%d,%d],\"fw\":%d,\"auto\":%d,\"lat\":%d,\"jfw\":%d,\"jon\":%d,\"ip\":\"%s\",\"jip\":\"%s\",\"ust\":%d,\"upc\":%d,\"utry\":%d,\"chk\":%d,\"obs\":%d,\"jsc\":%.2f,\"heap\":%d,\"blk\":%d,\"msg\":\"%s\",\"sd\":%d,\"inv\":[%d,%d],\"lm\":[%d,%d,%d,%d],\"lv\":[%.3f,%.3f,%.3f,%.3f],"
-    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d,\"jft\":%d}",
+    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d,\"jft\":%d,\"jw\":%.1f,\"jws\":%d}",
     motorsOn, trackingOn, src, stepsToDeg(pan, pp), stepsToDeg(tilt, tp), pp / STEPS_PER_TURN, tp / STEPS_PER_TURN, pan.gear, tilt.gear,
     limited(pan), limited(tilt), pan.found, tilt.found, (int)maxRpm, ramp, trackScale, trackRamp, (int)WiFi.RSSI(),
     presetSet[0], presetSet[1], presetSet[2], presetSet[3], presetSet[4], presetSet[5],
@@ -811,8 +838,8 @@ void sendStatus() {
     presetName[0], presetName[1], presetName[2], presetName[3], presetName[4], presetName[5], (unsigned long)(millis() / 1000),
     whyCode[0], whyCode[1],
     // each stick as the head has it right now, share of the stick's full speed: page pan, page tilt, box pan, box tilt (0 once it has gone quiet)
-    (millis() - stickMs[0] < DEADMAN_MS ? stickCmd[0][0] : 0) / (maxSps() * joyScale), (millis() - stickMs[0] < DEADMAN_MS ? stickCmd[0][1] : 0) / (maxSps() * joyScale),
-    (millis() - stickMs[1] < DEADMAN_MS ? stickCmd[1][0] : 0) / (maxSps() * joyScale), (millis() - stickMs[1] < DEADMAN_MS ? stickCmd[1][1] : 0) / (maxSps() * joyScale),
+    (millis() - stickMs[0] < DEADMAN_MS ? stickCmd[0][0] : 0) / joyTopSps(pan), (millis() - stickMs[0] < DEADMAN_MS ? stickCmd[0][1] : 0) / joyTopSps(tilt),
+    (millis() - stickMs[1] < DEADMAN_MS ? stickCmd[1][0] : 0) / joyTopSps(pan), (millis() - stickMs[1] < DEADMAN_MS ? stickCmd[1][1] : 0) / joyTopSps(tilt),
     pan.v * sgn(pan) / STEPS_PER_TURN, tilt.v * sgn(tilt) / STEPS_PER_TURN,
     (int)(devPass == DEFAULT_PASS), (int)(pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000), trkAcc, trkDec, trkJerk,
     // the tracker's status and how old it is (ms; -1 never received)
@@ -820,7 +847,10 @@ void sendStatus() {
     (unsigned)trkStat[5], (unsigned)trkStat[6], (unsigned)trkStat[7], (unsigned)trkStat[8], (unsigned)trkStat[9],
     trkStatMs ? (long)(now - trkStatMs) : -1L,
     (int)(stopHeld && !trackingOn),                                        // stopped by STOP: tracking stays blocked
-    (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyFault : 0);
+    (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyFault : 0,
+    // the picture width the sticks work in, degrees (0: pan gear not known, the sticks work as before) and where it
+    // came from (2 the tracker now, 1 remembered, 0 assumed 9)
+    pan.gear > 0 ? jw : 0.0f, jws);
   web.send(200, "application/json", b);
 }
 
@@ -928,6 +958,9 @@ void webSetup() {
     snprintf(l, sizeof l, "sticks: page pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets), box pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets)\n", stickCmd[0][0], stickCmd[0][1], stickMs[0] ? (long)(now - stickMs[0]) : -1L, (unsigned long)stickCount[0], stickCmd[1][0], stickCmd[1][1], stickMs[1] ? (long)(now - stickMs[1]) : -1L, (unsigned long)stickCount[1]); t += l;
     snprintf(l, sizeof l, "movement task, longest ever per part: lock wait %lu ms, movement %lu ms, OBS link %lu ms, joystick link %lu ms. OBS replies not sent %lu, stuck OBS connections closed %lu, dead OBS connections replaced %lu\n", (unsigned long)secMax[0], (unsigned long)secMax[1], (unsigned long)secMax[2], (unsigned long)secMax[3], (unsigned long)obsDropped, (unsigned long)obsKicked, (unsigned long)obsReplaced); t += l;
     snprintf(l, sizeof l, "protocol 2 (degrees per second): %s, speed commands %lu, angle reports %lu, stops for 0.6 s of silence %lu, longest gap between commands %lu ms; profile: speed-up %.1f deg/s2, braking %.1f deg/s2, jerk %.0f deg/s3\n", (pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000) ? "driving" : "not driving", (unsigned long)v2Count, (unsigned long)v2Reports, (unsigned long)v2Deadman, (unsigned long)v2GapMax, trkAcc, trkDec, trkJerk); t += l;
+    { int js = 0; const float jw = joyWidthDeg(&js);
+      snprintf(l, sizeof l, "joystick: full stick %s, picture %.1f deg (%s): pan %.1f deg/s, tilt %.1f deg/s\n", pan.gear > 0 || tilt.gear > 0 ? "in picture widths" : "share of the top speed (gears not known)", jw,
+               js == 2 ? "from the tracker now" : js == 1 ? "remembered" : "assumed", pan.gear > 0 ? joyTopSps(pan) / stepsPerDeg(pan) : 0.0f, tilt.gear > 0 ? joyTopSps(tilt) / stepsPerDeg(tilt) : 0.0f); t += l; }
     snprintf(l, sizeof l, "exact speeds (06 7E): %s, stops for 1.5 s of silence %lu\n", viscaFine ? "last used" : "not used last", (unsigned long)fineDeadman); t += l;
     snprintf(l, sizeof l, "tracker status: id %u, level %u, %lu received, last %ld ms ago\n", (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned long)trkStatCount, trkStatMs ? (long)(now - trkStatMs) : -1L); t += l;
     snprintf(l, sizeof l, "Wi-Fi %d dBm, free memory %d KB, longest pause: movement task %lu ms, web side %lu ms, page requests %lu\nlast requests (seconds since power-up):\n", (int)WiFi.RSSI(), (int)(ESP.getFreeHeap() / 1024), (unsigned long)ctlMaxMs, (unsigned long)loopMaxMs, (unsigned long)httpCount); t += l;
@@ -1178,6 +1211,14 @@ void loop() {
     lastJoyNudge = now; boxNudges++;
     ev("joystick box on build %d: told to update itself (%s)", joyBuild, quiet ? "head not in use" : "after Update both");
     for (int i = 0; i < 3; i++) { tellJoystick("U"); delay(30); }
+  }
+  // The picture width the sticks work in, kept for when OBS is not running: saved each time the tracker's changes (by
+  // more than 3 %), never while the head moves, at most once a minute.
+  {
+    static uint32_t lastJw = 0; int js = 0; const float jw = joyWidthDeg(&js);
+    if (js == 2 && (!x70joy::width_ok(joyWidthKept) || fabsf(jw - joyWidthKept) > 0.03f * joyWidthKept) && !headMoving() && (lastJw == 0 || now - lastJw > 60000UL)) {
+      lastJw = now; joyWidthKept = jw; prefs.putFloat("jfov", jw); ev("joystick: picture width %.1f deg remembered", jw);
+    }
   }
   if (updateRequested && !headMoving() && chkState == 0) {
     updateRequested = false;

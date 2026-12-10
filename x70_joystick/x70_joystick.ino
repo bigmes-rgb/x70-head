@@ -13,8 +13,9 @@
   IMPORTANT: the stick's + wires go to 3V3, never to 5V / VIN.
 
   First power-up: leave the stick alone for 3 seconds (it learns the centre), then push it fully
-  left, right, up and down once (it learns the range and remembers it).
-  Reset what it learned: hold both buttons for 5 seconds.
+  left, right, up and down once and hold it there a moment (it learns the range and remembers it).
+  Reset what it learned: press both buttons at the same moment and hold them for 5 seconds
+  (if the CW/CCW switch is already in, click it out first).
 
   Wi-Fi: nothing to type here. On first start the box makes its own Wi-Fi "X70-Joystick" (password x70head123).
   Join it, open http://192.168.4.1 and enter the same network the head is on.
@@ -52,6 +53,7 @@ const int PIN_BTN2 = 26;     // CW/CCW button
 const int PIN_LED = 2;       // on-board LED: on = connected to Wi-Fi
 const int HEAD_PORT = 52380;
 const int MIN_SPAN = 250;    // smallest stick range believed before it has learned the real one (ADC counts)
+const float JOY_DEAD = 0.09f; // a reading below this is the stick at rest; the head's dead band for the box is the same (JOY_BOX_DEAD)
 
 WiFiUDP udp;
 WiFiUDP cmdUdp;                          // the head tells the box to update on port 52379
@@ -69,8 +71,10 @@ WebServer web(80);
 HTTPUpdateServer webUpdater;
 Preferences prefs;
 
-// lo / hi = learned travel each side of centre; bad = the sensor reads at a limit (a loose wire), okSince = back in range
-struct AxisIn { int pin; int centre; int lo; int hi; const char *key; const char *name; bool bad; uint32_t okSince; };
+// lo / hi = learned travel each side of centre; bad = the sensor reads at a limit (a loose wire), okSince = back in range;
+// last = the last three readings (from centre), which the range learns from; farLo / farHi = the furthest single
+// reading each way, which tells a full push at the end of the scale from a loose wire
+struct AxisIn { int pin; int centre; int lo; int hi; const char *key; const char *name; bool bad; uint32_t okSince; int last[3]; uint8_t n; int farLo, farHi; };
 AxisIn A = {PIN_A, 2048, MIN_SPAN, MIN_SPAN, "a", "top", false, 0}, B = {PIN_B, 2048, MIN_SPAN, MIN_SPAN, "b", "side", false, 0};
 struct Btn { int pin; bool last; uint32_t lastEvt, lastEdge; };
 Btn b1 = {PIN_BTN1, false, 0, 0}, b2 = {PIN_BTN2, false, 0, 0};
@@ -80,7 +84,7 @@ uint32_t stickUsedMs = 0;                // last time the stick was pushed (0 = 
 
 int readAvg(int pin) { long s = 0; for (int i = 0; i < 32; i++) s += analogRead(pin); return (int)(s / 32); }
 
-void loadSpan(AxisIn &x) { String k = x.key; x.lo = prefs.getInt((k + "lo").c_str(), MIN_SPAN); x.hi = prefs.getInt((k + "hi").c_str(), MIN_SPAN); }
+void loadSpan(AxisIn &x) { String k = x.key; x.lo = prefs.getInt((k + "lo").c_str(), MIN_SPAN); x.hi = prefs.getInt((k + "hi").c_str(), MIN_SPAN); x.farLo = x.lo; x.farHi = x.hi; }
 void saveSpan(const AxisIn &x) { String k = x.key; prefs.putInt((k + "lo").c_str(), x.lo); prefs.putInt((k + "hi").c_str(), x.hi); }
 
 // A sensor reading at the very end of the scale (0 V or 3.3 V) is a broken 3V3 or GND wire, not the stick: it would
@@ -93,16 +97,16 @@ const int RAIL_LO = 20, RAIL_HI = 4075;      // ADC counts, average of 32 readin
 const int RAIL_NEAR = 300;
 uint8_t sensorFaults() { return (A.bad ? 1 : 0) | (B.bad ? 2 : 0); }   // as sent to the head: 1 top, 2 side
 bool stickReaches(const AxisIn &x, int raw) {
-  return raw > RAIL_HI ? x.centre + x.hi >= RAIL_HI - RAIL_NEAR : x.centre - x.lo <= RAIL_LO + RAIL_NEAR;
+  return raw > RAIL_HI ? x.centre + x.farHi >= RAIL_HI - RAIL_NEAR : x.centre - x.farLo <= RAIL_LO + RAIL_NEAR;
 }
 
-// Stick position from -1 to 1. Learns the furthest it has ever been pushed each way.
+// Stick position from -1 to 1. Learns how far the stick goes each way (from readings it holds for three reads in a row).
 float readAxis(AxisIn &x) {
   const int raw = readAvg(x.pin), d = raw - x.centre;
   const uint32_t now = millis();
   if ((raw < RAIL_LO || raw > RAIL_HI) && (x.bad || !stickReaches(x, raw))) {
     if (!x.bad) { x.bad = true; Serial.printf("The %s sensor reads %d, at the end of the scale: a loose wire? Ignored for now.\n", x.name, raw); }
-    x.okSince = 0;
+    x.okSince = 0; x.last[0] = x.last[1] = x.last[2] = 0;
     return 0;
   }
   if (x.bad) {
@@ -112,8 +116,15 @@ float readAxis(AxisIn &x) {
     if ((int32_t)(now - x.okSince) < 500) return 0;
     x.bad = false; Serial.printf("The %s sensor reads normally again\n", x.name);
   }
-  if (d > x.hi)  { x.hi = d;  spanDirty = true; spanDirtyMs = millis(); }
-  if (-d > x.lo) { x.lo = -d; spanDirty = true; spanDirtyMs = millis(); }
+  if (d > x.farHi) x.farHi = d;
+  if (-d > x.farLo) x.farLo = -d;
+  // The range grows only to a reading the stick held for three reads in a row (75 ms): one noise spike at a full push
+  // used to widen it for good, and full stick then gave less than full speed.
+  x.last[x.n] = d; x.n = (x.n + 1) % 3;
+  const int a0 = x.last[0], a1 = x.last[1], a2 = x.last[2];
+  const int least = a0 < a1 ? (a0 < a2 ? a0 : a2) : (a1 < a2 ? a1 : a2), most = a0 > a1 ? (a0 > a2 ? a0 : a2) : (a1 > a2 ? a1 : a2);
+  if (least > x.hi)  { x.hi = least;  spanDirty = true; spanDirtyMs = millis(); }
+  if (-most > x.lo)  { x.lo = -most;  spanDirty = true; spanDirtyMs = millis(); }
   float v = d >= 0 ? (float)d / (x.hi * 0.97f) : (float)d / (x.lo * 0.97f);     // full output just before the mechanical end
   return constrain(v, -1.0f, 1.0f);
 }
@@ -398,7 +409,19 @@ void loop() {
     static float fx = 0, fy = 0; static bool pushed = false;
     fx += 0.55f * (x - fx); fy += 0.55f * (y - fy); x = fx; y = fy;
     float mag = fmaxf(fabsf(x), fabsf(y));
-    if (pushed ? mag < 0.045f : mag > 0.085f) pushed = !pushed;
+    if (pushed ? mag < 0.045f : mag > JOY_DEAD) pushed = !pushed;
+    // A stick that comes to rest a little off its centre must count as let go, or the head keeps "joystick in hand"
+    // and face tracking stays off. Pushed but inside the dead band for 1 s: let go. Pushed less than twice the dead
+    // band (the head barely moves there) and held still for 10 s: let go, and pushed again only once it moves on
+    // from there or comes back to the centre.
+    static uint32_t inBandSince = 0, stillSince = 0; static float sx = 0, sy = 0, rx = 0, ry = 0; static bool offRest = false;
+    if (offRest && (mag < 0.045f || fmaxf(fabsf(x - rx), fabsf(y - ry)) > JOY_DEAD)) offRest = false;
+    if (offRest) pushed = false;
+    if (!pushed || mag >= JOY_DEAD) inBandSince = 0;
+    else if (inBandSince == 0) inBandSince = now | 1;
+    else if (now - inBandSince >= 1000) pushed = false;
+    if (!pushed || mag >= 2 * JOY_DEAD || fmaxf(fabsf(x - sx), fabsf(y - sy)) > 0.04f) { sx = x; sy = y; stillSince = now; }
+    else if (now - stillSince >= 10000) { pushed = false; offRest = true; rx = x; ry = y; Serial.println(F("The stick rests a little off its centre: counted as let go")); }
     bool moving = pushed;
     // After start-up, and after the Wi-Fi comes back, nothing is sent until the stick has been seen at rest for half
     // a second. A stick that reads "pushed" at that moment is a fault, not a command.
@@ -431,10 +454,17 @@ void loop() {
     b2.last = in2; trkEdgeMs = now; trkWanted = in2 != trkInvert;
     if (wifi) sendEvent(trkWanted ? "T,1" : "T,0");
   }
-  bool both = digitalRead(PIN_BTN1) == LOW && digitalRead(PIN_BTN2) == LOW;
-  if (!both) bothSince = now;
-  else if (now - bothSince > 5000) {                              // both held 5 s: forget the learned range
-    bothSince = now; A.lo = A.hi = B.lo = B.hi = MIN_SPAN; saveSpan(A); saveSpan(B);
-    Serial.println(F("Stick range forgotten. Push it fully each way once."));
+  // Forget the learned range: both buttons pressed at the same moment (within 1 s) and held 5 s. Both presses must be
+  // new, so a thumb resting on POWER, a button left clicked in or the CW/CCW switch left in (tracking allowed) never
+  // starts it, and a button already down at power-up never counts. Once per press.
+  static uint32_t down1 = 1, down2 = 1;           // when each button went down; 0 = up, 1 = down since power-up or already used
+  const bool d1 = digitalRead(PIN_BTN1) == LOW, d2 = digitalRead(PIN_BTN2) == LOW;
+  down1 = !d1 ? 0 : down1 != 0 ? down1 : (now | 2);
+  down2 = !d2 ? 0 : down2 != 0 ? down2 : (now | 2);
+  const bool together = down1 > 1 && down2 > 1 && abs((int32_t)(down1 - down2)) < 1000;
+  if (!together) bothSince = now;
+  else if (now - bothSince > 5000) {
+    down1 = down2 = 1; A.lo = A.hi = B.lo = B.hi = MIN_SPAN; A.farLo = A.farHi = B.farLo = B.farHi = MIN_SPAN; saveSpan(A); saveSpan(B);
+    Serial.println(F("Stick range forgotten. Push it fully each way once and hold it there a moment."));
   }
 }
