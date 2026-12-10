@@ -45,6 +45,8 @@ const char *DEFAULT_PASS = "x70head123";   // device password until you change i
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 #include <TMCStepper.h>
 #include <FastAccelStepper.h>
 #include "x70_motion_profile.h"
@@ -70,6 +72,7 @@ const uint32_t MANUAL_HOLD_MS = 3000;  // joystick beats face tracking for this 
 const uint32_t DEADMAN_MS     = 600;   // joystick page gone quiet -> stop
 const uint32_t VISCA_DEADMAN_MS = 3000; // OBS / tracker gone quiet while it had the head moving -> stop
 const uint32_t V2_DEADMAN_MS = 600;     // the same for protocol 2, which sends 25-50 commands a second -> ease to a stop
+const uint32_t FINE_DEADMAN_MS = 1500;  // the same for exact speeds (06 7E): repeated every 0.4 s, or after a reply wait of up to 0.7 s
 
 TMC2209Stepper drvTilt(&Serial2, R_SENSE, TILT_ADDR);
 TMC2209Stepper drvPan (&Serial2, R_SENSE, PAN_ADDR);
@@ -83,6 +86,7 @@ WiFiUDP    joyUdp;                 // joystick box, port 52380
 Preferences prefs;
 String wifiSsid, wifiPass, wifiSsid2, wifiPass2, devPass;      // stored in the device (Wi-Fi page)
 int  latestBuild = -1, joyBuild = -1;    // newest build on GitHub; build the joystick box reports
+int  joyFault = 0;                       // the box's stick sensors reading at the end of their scale: 1 top, 2 side
 uint32_t joySeenMs = 0;
 IPAddress joyIP;                         // where the joystick box was last heard from
 bool updateRequested = false;
@@ -91,6 +95,7 @@ volatile int updStage = 0, updPct = 0, updTry = 0;   // 1 connecting, 2 download
 bool autoUpdate = false;                  // check GitHub by itself and install new builds while the head is idle (off by
                                           // default: equipment that may be on air never updates itself; never while OBS is connected)
 uint32_t lastInputMs = 0;                // last joystick / OBS command
+uint32_t boxUpdUntil = 0;                // the joystick box may be told to update until then (after an Update both)
 String fwMsg = "";
 
 struct Axis {
@@ -115,6 +120,7 @@ float maxRpm = 120;        // top motor speed (page slider)
 float ramp   = 1.0f;       // seconds for a speed change to ease in / out (page slider)
 bool  motorsOn = false;
 bool  trackingOn = true;   // false = ignore OBS / face tracking (joystick box button or the page)
+bool  stopHeld = false;    // tracking was blocked by STOP: it stays blocked until someone allows it again
 float trackScale = 0.2f;   // tracking speed scale: 1.0 = the speeds of a Sony PTZ camera, lower = finer and gentler (tune page)
 float trackRamp  = 0.5f;   // seconds for a tracking speed change to ease in / out (tune page)
 uint32_t viscaLastMs = 0;  // last pan/tilt command from OBS
@@ -128,6 +134,7 @@ uint16_t trkStat[10] = {0};
 uint32_t trkStatMs = 0, trkStatCount = 0;
 uint32_t v2Count = 0;                                  // protocol 2 commands received (diagnostics)
 uint32_t v2Reports = 0, v2Deadman = 0, v2GapMax = 0, v2PrevMs = 0;   // reports sent, stops for silence, longest gap while driving
+bool viscaFine = false; uint32_t fineDeadman = 0;   // the last speed came as exact speeds (06 7E); stops for silence
 // Camera speed in degrees per second for each VISCA speed number, as the Face Tracker plugin assumes it (Sony table).
 const float SONY_PAN[25]  = {0, 0.875f, 1.55f, 2.075f, 2.4f, 2.6f, 2.8f, 3.0f, 3.2f, 3.45f, 3.875f, 4.7f, 6.375f, 9.75f, 14.5f, 19.5f, 25.25f, 31.75f, 38.25f, 46.5f, 59.0f, 74.0f, 89.0f, 104.5f, 120.0f};
 const float SONY_TILT[19] = {0, 0.875f, 1.55f, 2.075f, 3.225f, 4.75f, 6.175f, 8.0f, 10.0f, 12.25f, 15.0f, 18.5f, 23.5f, 30.5f, 39.0f, 48.5f, 58.75f, 69.25f, 80.0f};
@@ -262,6 +269,34 @@ void ev(const char *fmt, ...) {
   evHead = (evHead + 1) % NEV; if (evCount < NEV) evCount++;
   if (evLock) xSemaphoreGive(evLock);
 }
+
+// ---------------- a new build is kept only once it runs ----------------
+// After an update the new build is on trial. If it crashes, hangs or loses power before it is kept, the next start-up
+// goes back to the build before it by itself (the head holds both). It is kept once it has run for a minute with its
+// movement task going round and a Wi-Fi up (the church's or its own), and always just before a restart or another
+// update: either would otherwise undo it.
+bool otaTrial = false;
+extern "C" bool verifyRollbackLater() { return true; }   // the start-up code leaves the keeping to otaKeep()
+void otaKeep(const char *why) {
+  if (!otaTrial) return;
+  otaTrial = false;
+  esp_err_t e = esp_ota_mark_app_valid_cancel_rollback();
+  ev("build %d kept: %s%s", FW_BUILD, why, e == ESP_OK ? "" : " (could not record it)");
+}
+// At start-up: is this build on trial, or was a new build just undone? The undone one is named once (by its
+// fingerprint), in the event log and on the page.
+void otaStart() {
+  const esp_partition_t *run = esp_ota_get_running_partition(), *bad = esp_ota_get_last_invalid_partition();
+  esp_ota_img_states_t st; esp_app_desc_t d;
+  otaTrial = run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+  if (otaTrial) { ev("new build %d on trial: kept after a minute of normal running", FW_BUILD); return; }
+  if (!bad || esp_ota_get_partition_description(bad, &d) != ESP_OK) return;
+  char id[17]; for (int i = 0; i < 8; i++) snprintf(id + 2 * i, 3, "%02x", d.app_elf_sha256[i]);
+  if (prefs.getString("otabad", "") == id) return;
+  prefs.putString("otabad", id);
+  ev("UPDATE UNDONE: the new build stopped in its first minute, back on build %d", FW_BUILD);
+  prefs.putString("updmsg", String("The new build stopped in its first minute (a crash, or the power went off), so the head went back to build ") + FW_BUILD + ". Update again to retry.");
+}
 bool driversDown = false;                // true while a driver is not answering (no 12 V)
 unsigned long lastDrvCheck = 0;
 // Runs once a second while the head is still. Lets 12 V and USB be plugged in any order:
@@ -338,6 +373,7 @@ void motionTick(float dt) {
   bool manual = (int32_t)(manualUntil - now) > 0;
   if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && now - viscaLastMs > VISCA_DEADMAN_MS) pan.viscaCmd = tilt.viscaCmd = 0;
   if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && (pan.v2 || tilt.v2) && now - viscaLastMs > V2_DEADMAN_MS) { pan.viscaCmd = tilt.viscaCmd = 0; v2Deadman++; ev("protocol 2: no command for 0.6 s, easing to a stop"); }
+  if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && viscaFine && now - viscaLastMs > FINE_DEADMAN_MS) { pan.viscaCmd = tilt.viscaCmd = 0; fineDeadman++; ev("exact speeds: no command for 1.5 s, easing to a stop"); }
   for (Axis *xp : AX) {
     Axis &x = *xp;
     const int ai = xp == &tilt ? 1 : 0;
@@ -447,7 +483,7 @@ int nib4(const uint8_t *p) { return (int16_t)(((p[0] & 15) << 12) | ((p[1] & 15)
 void v2Speeds(const uint8_t *q) {
   int16_t pv = (int16_t)(uint16_t)((q[0] & 15) << 12 | (q[1] & 15) << 8 | (q[2] & 15) << 4 | (q[3] & 15));
   int16_t tv = (int16_t)(uint16_t)((q[4] & 15) << 12 | (q[5] & 15) << 8 | (q[6] & 15) << 4 | (q[7] & 15));
-  viscaLastMs = millis(); v2Count++;
+  viscaLastMs = millis(); v2Count++; viscaFine = false;
   if (v2PrevMs != 0 && viscaLastMs - v2PrevMs < 5000 && viscaLastMs - v2PrevMs > v2GapMax) v2GapMax = viscaLastMs - v2PrevMs;   // longer = not driving
   v2PrevMs = viscaLastMs;
   const float kp = pan.gear > 0 ? pan.gear * STEPS_PER_TURN / 360.0f : 0, kt = tilt.gear > 0 ? tilt.gear * STEPS_PER_TURN / 360.0f : 0;
@@ -538,7 +574,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
       int16_t tv = (int16_t)(uint16_t)((p[8] & 15) << 12 | (p[9] & 15) << 8 | (p[10] & 15) << 4 | (p[11] & 15));
       float ps = fineSps(pan, pv * 0.01f, false), ts = fineSps(tilt, tv * 0.01f, true);
       viscaLastMs = millis();
-      pan.v2 = tilt.v2 = false;
+      pan.v2 = tilt.v2 = false; viscaFine = true;
       pan.viscaCmd  = pv < 0 ? -ps : ps;                                     // + = right
       tilt.viscaCmd = tv < 0 ? ts : -ts;                                     // + = down, as in the standard command
       if (ps != 0 || ts != 0) lastInputMs = millis();
@@ -546,7 +582,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
     } else if (n >= 9 && p[2] == 0x06 && p[3] == 0x01) {                    // pan/tilt drive
       float ps = viscaSps(pan, p[4], false), ts = viscaSps(tilt, p[5], true);
       viscaLastMs = millis();
-      pan.v2 = tilt.v2 = false;
+      pan.v2 = tilt.v2 = false; viscaFine = false;
       pan.viscaCmd  = p[6] == 0x01 ? -ps : (p[6] == 0x02 ? ps : 0);         // 01 left, 02 right
       if (p[6] != 0x03 || p[7] != 0x03) lastInputMs = millis();
       tilt.viscaCmd = p[7] == 0x01 ? ts : (p[7] == 0x02 ? -ts : 0);         // 01 up, 02 down
@@ -667,6 +703,8 @@ void broadcastText(const char *msg, int port) {
 // Updates install in a clean restart: the head comes back up with only Wi-Fi and its page running,
 // so the download has the whole memory and network to itself, and the page can show live progress.
 void requestUpdateRestart() {
+  otaKeep("an update starts");                 // a restart on trial would undo this build instead. (Never once the new
+                                               // build is written: keeping then would keep that one, untried.)
   for (Axis *x : AX) if (x->st) { long p = x->st->getCurrentPosition(); if (p != x->saved) { x->saved = p; prefs.putLong(k(*x, "pos").c_str(), p); } }
   prefs.putBool("upd", true);
   delay(400);
@@ -683,7 +721,7 @@ void updateTask(void *) {
     WiFiClientSecure c; c.setInsecure();
     String url = (attempt % 2) ? String(FW_SITE) + FW_FILE + "?t=" + String(esp_random()) : String(FW_BASE) + FW_FILE;   // installer site first, release link as the fallback
     t_httpUpdate_return r = httpUpdate.update(c, url);
-    if (r == HTTP_UPDATE_OK) { updPct = 100; updStage = 3; delay(2500); ESP.restart(); }
+    if (r == HTTP_UPDATE_OK) { updPct = 100; updStage = 3; prefs.putBool("boxupd", true); delay(2500); ESP.restart(); }   // the box follows
     char tls[80] = ""; int te = c.lastError(tls, sizeof tls);       // the exact reason the secure connection gave, for diagnosis
     err = httpUpdate.getLastErrorString(); if (te) { err += " / "; err += tls; }
     err.replace("\"", "'");
@@ -711,7 +749,10 @@ void recallPreset(int n) {
   ev("preset %d asked for", n + 1);
   if (n >= 0 && n < NPRESET && presetSet[n]) { manualUntil = millis() + MANUAL_HOLD_MS; pan.viscaCmd = tilt.viscaCmd = 0; gotoPos(presetPos[n][0], presetPos[n][1]); }
 }
-void setTracking(bool on) { if (on != trackingOn) ev("tracking %s by the joystick box", on ? "ALLOWED" : "BLOCKED"); trackingOn = on; if (!on) pan.viscaCmd = tilt.viscaCmd = 0; }
+void setTracking(bool on, const char *by) {
+  if (on != trackingOn) ev("tracking %s by %s", on ? "ALLOWED" : "BLOCKED", by);
+  Lock l; trackingOn = on; if (on) stopHeld = false; else pan.viscaCmd = tilt.viscaCmd = 0;
+}
 // Joystick box packets (text, UDP 52380):  "J,x,y"  stick   |  "B,id,P,n"  recall preset n   |  "B,id,T"  tracking on/off
 void joyBoxPoll() {
   static long lastId = -1;
@@ -726,12 +767,18 @@ void joyBoxPoll() {
     else if (sscanf(b, "H,%d", &k) == 1) {                                           // joystick box heartbeat: build number, tracking switch
       joyBuild = k; joySeenMs = millis();
       int sw = -1; static int lastSw = -1;
-      if (sscanf(b, "H,%*d,%d", &sw) == 1 && sw != lastSw) { lastSw = sw; setTracking(sw != 0); }   // follow the switch when it changes (also after a restart)
+      if (sscanf(b, "H,%*d,%d", &sw) == 1 && sw != lastSw) { lastSw = sw; setTracking(sw != 0, "the joystick box"); }   // follow the switch when it changes (also after a restart)
+      int ft = 0; sscanf(b, "H,%*d,%*d,%d", &ft);                                   // older boxes do not say
+      if (ft != joyFault) {
+        joyFault = ft;
+        if (ft) ev("joystick box: %s stick sensor reads at the end of its scale (loose wire?), ignored", ft == 3 ? "each" : ft == 1 ? "top" : "side");
+        else ev("joystick box: stick sensors read normally again");
+      }
       char a[16]; snprintf(a, sizeof a, "A,%d", FW_BUILD); sendText(joyIP, a, 52379);  // answer, so the box learns the head's address
     }
     else if (sscanf(b, "B,%ld,P,%d", &id, &k) == 2) { if (id != lastId) { lastId = id; recallPreset(k); } }
-    else if (sscanf(b, "B,%ld,T,%d", &id, &k) == 2) { if (id != lastId) { lastId = id; setTracking(k != 0); } }          // tracking switch position
-    else if (sscanf(b, "B,%ld,T", &id) == 1 && strchr(b, 'T')) { if (id != lastId) { lastId = id; setTracking(!trackingOn); } }   // older boxes: toggle
+    else if (sscanf(b, "B,%ld,T,%d", &id, &k) == 2) { if (id != lastId) { lastId = id; setTracking(k != 0, "the joystick box"); } }          // tracking switch position
+    else if (sscanf(b, "B,%ld,T", &id) == 1 && strchr(b, 'T')) { if (id != lastId) { lastId = id; setTracking(!trackingOn, "the joystick box"); } }   // older boxes: toggle
   }
 }
 
@@ -749,7 +796,7 @@ void sendStatus() {
   snprintf(b, sizeof b,
     "{\"on\":%d,\"trk\":%d,\"src\":%d,\"pd\":%.2f,\"td\":%.2f,\"pt\":%.3f,\"tt\":%.3f,\"gp\":%.2f,\"gt\":%.2f,\"pl\":%d,\"tl\":%d,\"dp\":%d,\"dt\":%d,"
     "\"max\":%d,\"ramp\":%.1f,\"tsc\":%.2f,\"tramp\":%.1f,\"rssi\":%d,\"ps\":[%d,%d,%d,%d,%d,%d],\"fw\":%d,\"auto\":%d,\"lat\":%d,\"jfw\":%d,\"jon\":%d,\"ip\":\"%s\",\"jip\":\"%s\",\"ust\":%d,\"upc\":%d,\"utry\":%d,\"chk\":%d,\"obs\":%d,\"jsc\":%.2f,\"heap\":%d,\"blk\":%d,\"msg\":\"%s\",\"sd\":%d,\"inv\":[%d,%d],\"lm\":[%d,%d,%d,%d],\"lv\":[%.3f,%.3f,%.3f,%.3f],"
-    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld]}",
+    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d,\"jft\":%d}",
     motorsOn, trackingOn, src, stepsToDeg(pan, pp), stepsToDeg(tilt, tp), pp / STEPS_PER_TURN, tp / STEPS_PER_TURN, pan.gear, tilt.gear,
     limited(pan), limited(tilt), pan.found, tilt.found, (int)maxRpm, ramp, trackScale, trackRamp, (int)WiFi.RSSI(),
     presetSet[0], presetSet[1], presetSet[2], presetSet[3], presetSet[4], presetSet[5],
@@ -771,7 +818,9 @@ void sendStatus() {
     // the tracker's status and how old it is (ms; -1 never received)
     (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned)trkStat[2], (unsigned)trkStat[3], (unsigned)trkStat[4],
     (unsigned)trkStat[5], (unsigned)trkStat[6], (unsigned)trkStat[7], (unsigned)trkStat[8], (unsigned)trkStat[9],
-    trkStatMs ? (long)(now - trkStatMs) : -1L);
+    trkStatMs ? (long)(now - trkStatMs) : -1L,
+    (int)(stopHeld && !trackingOn),                                        // stopped by STOP: tracking stays blocked
+    (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyFault : 0);
   web.send(200, "application/json", b);
 }
 
@@ -784,8 +833,17 @@ void webSetup() {
     joyInput(web.arg("x").toFloat(), web.arg("y").toFloat(), 0);
     sendStatus();
   });
-  web.on("/stop", []() { ev("STOP pressed on the page"); stopAll(); manualUntil = millis() + MANUAL_HOLD_MS; sendStatus(); });
-  web.on("/trk", []() { trackingOn = !trackingOn; ev("tracking %s on the page", trackingOn ? "ALLOWED" : "BLOCKED"); if (!trackingOn) pan.viscaCmd = tilt.viscaCmd = 0; sendStatus(); });
+  // STOP stops every movement and blocks tracking until someone allows it again (the page's or OBS's Follow switch,
+  // or the joystick box's tracking switch), so the tracker cannot start the head again 3 s later. The sticks and the
+  // presets still work.
+  web.on("/stop", []() {
+    { Lock l; trackingOn = false; stopHeld = true; stopAll(); manualUntil = millis() + MANUAL_HOLD_MS; }
+    ev("STOP pressed: stopped, tracking blocked until someone allows it again");
+    sendStatus();
+  });
+  // /trk?on=1 allows tracking, /trk?on=0 blocks it (the same answer however often it is sent); /trk alone switches it
+  // over, for older OBS plugins.
+  web.on("/trk", []() { setTracking(web.hasArg("on") ? web.arg("on") != "0" : !trackingOn, "the page or OBS"); sendStatus(); });
   web.on("/log", []() {
     String t; t.reserve(NEV * 70 + 80);
     uint32_t u = millis() / 1000;
@@ -870,6 +928,7 @@ void webSetup() {
     snprintf(l, sizeof l, "sticks: page pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets), box pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets)\n", stickCmd[0][0], stickCmd[0][1], stickMs[0] ? (long)(now - stickMs[0]) : -1L, (unsigned long)stickCount[0], stickCmd[1][0], stickCmd[1][1], stickMs[1] ? (long)(now - stickMs[1]) : -1L, (unsigned long)stickCount[1]); t += l;
     snprintf(l, sizeof l, "movement task, longest ever per part: lock wait %lu ms, movement %lu ms, OBS link %lu ms, joystick link %lu ms. OBS replies not sent %lu, stuck OBS connections closed %lu, dead OBS connections replaced %lu\n", (unsigned long)secMax[0], (unsigned long)secMax[1], (unsigned long)secMax[2], (unsigned long)secMax[3], (unsigned long)obsDropped, (unsigned long)obsKicked, (unsigned long)obsReplaced); t += l;
     snprintf(l, sizeof l, "protocol 2 (degrees per second): %s, speed commands %lu, angle reports %lu, stops for 0.6 s of silence %lu, longest gap between commands %lu ms; profile: speed-up %.1f deg/s2, braking %.1f deg/s2, jerk %.0f deg/s3\n", (pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000) ? "driving" : "not driving", (unsigned long)v2Count, (unsigned long)v2Reports, (unsigned long)v2Deadman, (unsigned long)v2GapMax, trkAcc, trkDec, trkJerk); t += l;
+    snprintf(l, sizeof l, "exact speeds (06 7E): %s, stops for 1.5 s of silence %lu\n", viscaFine ? "last used" : "not used last", (unsigned long)fineDeadman); t += l;
     snprintf(l, sizeof l, "tracker status: id %u, level %u, %lu received, last %ld ms ago\n", (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned long)trkStatCount, trkStatMs ? (long)(now - trkStatMs) : -1L); t += l;
     snprintf(l, sizeof l, "Wi-Fi %d dBm, free memory %d KB, longest pause: movement task %lu ms, web side %lu ms, page requests %lu\nlast requests (seconds since power-up):\n", (int)WiFi.RSSI(), (int)(ESP.getFreeHeap() / 1024), (unsigned long)ctlMaxMs, (unsigned long)loopMaxMs, (unsigned long)httpCount); t += l;
     for (int i = 0; i < 10; i++) { const char *r = reqLog[(reqHead + i) % 10]; if (r[0]) { t += "  "; t += r; t += '\n'; } }
@@ -917,7 +976,7 @@ void webSetup() {
     String note = "Still not back? If you moved it to a different Wi-Fi, put this phone or PC on that Wi-Fi and open x70head.local. If the name or password was wrong, join the Wi-Fi called X70-Head and open 192.168.4.1/wifi to correct it.";
     String head = joyHere ? "Saved on the head and the joystick box. Both are restarting" : "Saved on the head only (joystick box not switched on). Restarting";
     web.send(200, "text/html", waitPage(head.c_str(), note.c_str(), "/s", 45));
-    delay(800); setMotors(false); ESP.restart();
+    delay(800); setMotors(false); otaKeep("restart for new Wi-Fi details"); ESP.restart();
   });
   webUpdater.setup(&web, "/update", "admin", devPass.c_str());   // upload a .bin from any browser
   web.begin();
@@ -947,6 +1006,30 @@ bool joinSavedWifi() {                         // two remembered networks: joins
   }
   return false;
 }
+// No Wi-Fi at power-up (a router or access point switched on with the head can take a minute or two longer to start):
+// the head keeps its own network X70-Head up and tries the saved networks again every 25 s, each try up to 15 s,
+// taking turns when there are two. Never while a phone or the joystick box is on X70-Head: a try makes the radio hop
+// channels, which would cut them off. Once joined, X70-Head is switched off and the head runs as if it had joined at
+// power-up. Never waits: it only starts or ends a try.
+const uint32_t WIFI_RETRY_MS = 25000, WIFI_TRY_MS = 15000;
+void wifiRetry(uint32_t now) {
+  static uint32_t tryStart = now; static int turn = 0;
+  const wifi_mode_t m = WiFi.getMode();
+  if ((m != WIFI_AP && m != WIFI_AP_STA) || (!wifiSsid.length() && !wifiSsid2.length())) return;
+  if (m == WIFI_AP_STA) {                                                  // a try is running
+    if (WiFi.status() == WL_CONNECTED) {
+      WiFi.mode(WIFI_STA); radioAwake();
+      ev("Wi-Fi joined %lu s after power-up, %s; X70-Head off", (unsigned long)(now / 1000), WiFi.localIP().toString().c_str());
+    } else if (WiFi.softAPgetStationNum() > 0 || now - tryStart > WIFI_TRY_MS) { WiFi.disconnect(); WiFi.mode(WIFI_AP); }
+    return;
+  }
+  if (WiFi.softAPgetStationNum() > 0 || now - tryStart < WIFI_RETRY_MS) return;
+  const bool second = !wifiSsid.length() || (wifiSsid2.length() && (turn++ & 1));
+  tryStart = now;
+  Serial.printf("Trying Wi-Fi \"%s\" again\n", second ? wifiSsid2.c_str() : wifiSsid.c_str());
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(second ? wifiSsid2.c_str() : wifiSsid.c_str(), second ? wifiPass2.c_str() : wifiPass.c_str());
+}
 
 // ---------------- start-up ----------------
 void controlTask(void *);
@@ -960,6 +1043,7 @@ void setup() {
   { static const char *why[] = {"unknown", "power-up", "external reset", "restart by the firmware", "CRASH (panic)", "CRASH (watchdog)", "CRASH (watchdog)", "CRASH (watchdog)", "deep sleep", "POWER DIP (brown-out)", "SDIO"};
     int r = (int)esp_reset_reason(); ev("started, build %d: %s", FW_BUILD, r >= 0 && r <= 10 ? why[r] : "unknown"); }
   loadAll();
+  otaStart();
 
   for (Axis *x : AX) {
     x->found = x->drv->version() == 0x21;
@@ -976,7 +1060,8 @@ void setup() {
 
   WiFi.setHostname("x70head");
   bool joined = joinSavedWifi();
-  if (joined) ev("Wi-Fi joined, address %s", WiFi.localIP().toString().c_str()); else ev("no Wi-Fi: own network X70-Head started");
+  if (joined) ev("Wi-Fi joined, address %s", WiFi.localIP().toString().c_str());
+  else ev("%s", wifiSsid.length() || wifiSsid2.length() ? "no Wi-Fi: own network X70-Head started, trying again every 25 s" : "no Wi-Fi saved: own network X70-Head started");
   if (joined) {
     Serial.printf("\nConnected. Joystick page: http://%s   (or http://x70head.local)\n", WiFi.localIP().toString().c_str());
     Serial.printf("OBS: VISCA over TCP port 5678, or VISCA over IP (UDP) port 52381, address %s\n", WiFi.localIP().toString().c_str());
@@ -989,10 +1074,12 @@ void setup() {
     if (joined) updMode = true; else prefs.putString("updmsg", "Update failed: the head could not join the Wi-Fi");
   }
   fwMsg = prefs.getString("updmsg", ""); if (fwMsg.length()) prefs.remove("updmsg");
+  if (!updMode && prefs.getBool("boxupd", false)) { prefs.remove("boxupd"); boxUpdUntil = millis() + 600000UL; }   // just updated: the box may follow for 10 min
   if (updMode) { webSetup(); xTaskCreate(updateTask, "update", 16384, NULL, 1, NULL); return; }
   ArduinoOTA.setHostname("x70head");                     // also starts the x70head.local name
   ArduinoOTA.setPassword(devPass.c_str());
-  ArduinoOTA.onStart([]() { stopAll(); for (Axis *x : AX) if (x->st) x->st->forceStop(); });   // stand still while updating
+  ArduinoOTA.onStart([]() { stopAll(); for (Axis *x : AX) if (x->st) x->st->forceStop(); otaKeep("an update starts"); });   // stand still while updating
+  Update.onProgress([](size_t done, size_t) { if (done == 0) otaKeep("an update starts"); });   // a .bin uploaded on /update
   ArduinoOTA.begin();
   webSetup();
   viscaTcp.begin();
@@ -1040,8 +1127,12 @@ void loop() {
   { static bool stalled = false; bool st = ctlAliveMs != 0 && (int32_t)(now - ctlAliveMs) > 500;
     if (st && !stalled) { for (Axis *x : AX) if (x->st && x->st->isRunning()) x->st->forceStop(); ev("MOVEMENT TASK STALLED: motors stopped"); }
     stalled = st; }
+  // A new build on trial is kept after a minute with the movement task going round and a Wi-Fi up.
+  if (otaTrial && now > 60000UL && ctlAliveMs != 0 && (int32_t)(now - ctlAliveMs) < 500 && (WiFi.status() == WL_CONNECTED || (WiFi.getMode() & WIFI_AP)))
+    otaKeep("ran normally for a minute");
   web.handleClient();
   ArduinoOTA.handle();
+  wifiRetry(now);
   // Automatic updates: look at GitHub every 10 minutes, but only while nothing is happening
   // (no joystick or OBS command and no movement for 5 minutes, or the first minutes after power-up).
   static uint32_t lastCheck = 0, lastJoyNudge = 0;
@@ -1049,23 +1140,45 @@ void loop() {
   if (now - lastDrvCheck > 1000UL && !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0) {
     lastDrvCheck = now; driverWatch();
   }
-  // Quiet: nothing moving or asked for, OBS not connected (it may be streaming), and nothing for 5 minutes.
-  bool quiet = !obsUp && !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0 &&
-               ((lastInputMs == 0 && lastMoveMs == 0) || (now - lastInputMs > 300000UL && now - lastMoveMs > 300000UL));
+  // While the head moves: a driver that restarted (a 12 V dip sets its reset flag) has fallen back to the coarse steps
+  // set by its address pins, so each step turns the motor 4 to 16 times as far, past the limits. Checked 5 times a
+  // second (the step pulses come from hardware; only this side uses the driver line). That axis stops and is set up again.
+  static uint32_t lastRunDrvCheck = 0;
+  if (now - lastRunDrvCheck > 200UL && headMoving()) {
+    lastRunDrvCheck = now;
+    for (Axis *x : AX) {
+      if (!x->found || x->drv->version() != 0x21 || !(x->drv->GSTAT() & 1)) continue;
+      { Lock l; if (x->st) x->st->forceStop(); x->v = x->a = 0; x->going = false; x->webCmd = x->viscaCmd = 0; configure(*x->drv); }
+      ev("%s driver restarted while moving (12 V dip?): stopped and set up again", x->name);
+    }
+  }
+  // Quiet = not in use: OBS not connected (it may be streaming), nothing moving or asked for, and for 5 minutes (or
+  // since power-up) no stick or tracking move, no movement and no speed command from any camera control.
+  bool still = !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0;
+  auto idle5 = [now](uint32_t t) { return t == 0 || now - t > 300000UL; };
+  bool quiet = !obsUp && still && idle5(lastInputMs) && idle5(lastMoveMs) && idle5(viscaLastMs);
   if (online && quiet && now > 45000UL && (lastCheck == 0 || now - lastCheck > 600000UL)) {
     lastCheck = now;
     startCheck(true);
   }
   if (chkState == 2) {                                                     // the answer from GitHub has arrived
     if (chkErr[0]) fwMsg = chkErr; else { latestBuild = chkBuild; fwMsg = ""; }
-    if (chkAuto && !chkErr[0] && autoUpdate && FW_BUILD > 0 && latestBuild > FW_BUILD) { Serial.printf("New build %d found: updating\n", latestBuild); updateRequested = true; }
+    if (chkAuto && quiet && !chkErr[0] && autoUpdate && FW_BUILD > 0 && latestBuild > FW_BUILD) { Serial.printf("New build %d found: updating\n", latestBuild); updateRequested = true; }
     chkState = 0;
   }
-  // joystick box still on an older build (it was off during the last update): tell it again, at most every 5 minutes
-  bool still = !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0;
-  if (online && still && joyBuild > 0 && (int32_t)(now - joySeenMs) < 6000 &&
-      (joyBuild < FW_BUILD || (quiet && autoUpdate && joyBuild < latestBuild)) &&            // the two always run the same build
-      (lastJoyNudge == 0 || now - lastJoyNudge > 300000UL)) { lastJoyNudge = now; for (int i = 0; i < 3; i++) { tellJoystick("U"); delay(30); } }
+  // The joystick box on an older build than the head (it was off during the last update): tell it to update itself.
+  // Its stick does nothing for the minute that takes, so only while the head is not in use (quiet, above) or in the
+  // 10 minutes after an update someone asked for (Update both), never while the head's own new build is on trial, and
+  // at most 3 times a power-up, 5 minutes apart, so a box whose update keeps failing is left alone after that.
+  static int boxNudges = 0;
+  bool boxBehind = joyBuild > 0 && (int32_t)(now - joySeenMs) < 6000 &&
+                   (joyBuild < FW_BUILD || (quiet && autoUpdate && joyBuild < latestBuild));   // the two run the same build
+  bool boxMayUpdate = quiet || (boxUpdUntil != 0 && (int32_t)(boxUpdUntil - now) > 0);
+  if (online && still && boxBehind && boxMayUpdate && !otaTrial && boxNudges < 3 && (lastJoyNudge == 0 || now - lastJoyNudge > 300000UL)) {
+    lastJoyNudge = now; boxNudges++;
+    ev("joystick box on build %d: told to update itself (%s)", joyBuild, quiet ? "head not in use" : "after Update both");
+    for (int i = 0; i < 3; i++) { tellJoystick("U"); delay(30); }
+  }
   if (updateRequested && !headMoving() && chkState == 0) {
     updateRequested = false;
     requestUpdateRestart();                    // the head goes first; the joystick box is told once the head is back (below)

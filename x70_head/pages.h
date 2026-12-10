@@ -162,7 +162,7 @@ nav a svg{display:block;margin:0 auto 2px;width:22px;height:22px;fill:none;strok
 <div class="c"><div class="ch"><span class="lb">Health check</span><small id="hls"></small></div><div id="hl"></div></div>
 <div class="c"><div class="ch"><span class="lb">Software</span><small id="ck" hidden><i class="spin"></i> asking GitHub…</small></div><dl id="fw"></dl>
 <div class="row" style="margin-top:12px"><button onclick="$('ck').hidden=false;q('/fw')">Check</button><button class="pr" id="upb" onclick="upGo()">Update both</button></div>
-<button class="sw" id="au" role="switch" style="margin-top:12px"><span><b>Update automatically</b><small>Installs new builds when the head is idle.</small></span><span class="tg"></span></button></div>
+<button class="sw" id="au" role="switch" style="margin-top:12px"><span><b>Update automatically</b><small>Installs new builds only when OBS is not connected and nobody has used the head for 5 minutes.</small></span><span class="tg"></span></button></div>
 <div class="c"><div class="ch"><span class="lb">Network</span></div><dl id="nw"></dl><button class="lk" onclick="location.href='/wifi'">Wi-Fi networks and password</button></div>
 <div class="c"><details id="evd"><summary><span class="lb">Recent events</span></summary><pre id="evt">loading…</pre><div class="row"><button onclick="evLoad()">Refresh</button><button onclick="evSel()">Select all to copy</button></div></details></div>
 <div class="c"><details id="dgd"><summary><span class="lb">Diagnostics</span></summary><pre id="dgt">loading…</pre><div class="row"><button onclick="dgLoad()">Refresh</button><button onclick="evSel('dgt')">Select all to copy</button></div></details></div>
@@ -243,13 +243,14 @@ if($('cks').dataset.h!=h){$('cks').innerHTML=h;$('cks').dataset.h=h}$('ring').st
 $('sut').textContent=n==6?'Setup complete':n?'Setup: '+(6-n)+' step'+(n==5?'':'s')+' left':'Let’s set up the head';$('sus').textContent=n==6?'Tap any line to redo it.':'About five minutes. The head stays slow and safe until its limits are set.';
 $('sug').textContent=n==6?'Run the guided setup again':n?'Continue':'Start guided setup';$('sug').onclick=function(){var k=0;for(var i=0;i<6;i++)if(!st[i][2]){k=i;break}wzOpen(n==6?0:k)};$('nd').hidden=n==6;return n}
 // ---- health check
+function jftWords(f){return 'The '+(f==3?'top and side sensors read':f==1?'top sensor reads':'side sensor reads')+' at the end of the scale, as a loose wire would. That part of the stick is ignored until it reads normally: check the wires inside the box.'}
 function health(s){var h=[],g=s.rssi>=-60?'strong':s.rssi>=-70?'good':s.rssi>=-80?'weak':'very weak';
 h.push(s.dp&&s.dt?['ok','Motor drivers answering']:['bd',(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver not answering','Check the driver board is seated and powered.']);
 h.push(s.on?['ok','Motors powered and holding']:['wn','Motors are switched off','Turn them on at the bottom of this page.']);
 h.push(s.pl&&s.tl?['ok','Travel limits set']:['wn','Travel limits not set','The head is held to a slow, safe speed. Setup tab.']);
 h.push(s.gp>0&&s.gt>0?['ok','Gears known']:['wn','Gears not known','Tracking and presets cannot use real angles. Setup tab.']);
 h.push(s.rssi>=-70?['ok','Wi-Fi signal '+g]:['wn','Wi-Fi signal '+g,'Move the access point closer or use the second saved network.']);
-h.push(s.jon?['ok','Joystick box connected (build '+s.jfw+')']:['wn','Joystick box not seen','Fine if you are not using it.']);
+h.push(s.jon?(s.jft?['bd','Joystick box: a stick sensor is faulty',jftWords(s.jft)]:['ok','Joystick box connected (build '+s.jfw+')']):['wn','Joystick box not seen','Fine if you are not using it.']);
 h.push(s.obs?['ok','OBS connected']:['wn','OBS is not connected','Open OBS and check the Face Tracker connection.']);
 h.push(s.blk>=30?['ok','Memory healthy ('+s.heap+' KB free)']:['wn','Memory is low ('+s.heap+' KB free, largest piece '+s.blk+' KB)','Restart the head before a service.']);
 h.push(s.lat>s.fw&&s.fw>0?['wn','Update available: build '+s.lat,'Software, below.']:['ok',s.lat<0?'Running build '+s.fw+' (newest not checked yet)':'Software up to date (build '+s.fw+')']);return h}
@@ -290,23 +291,24 @@ return{s:'Automatic',l:'Automatic: following the biggest person on stage. LOCK t
 function esc(x){return String(x).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 // ---- everything on the page follows the head's status
 function show(s){S=s;var mv=s.src;
-var H=s.ust>0?['Updating…','']:!s.on?['Motors are off','b']:mv==1?['You are driving','j']:mv==2?(s.trk&&s.obs?['Following the presenter','t']:['Moving to a preset','']):mv==3?['Tracking is blocked','']:['Holding still',''];
+var H=s.ust>0?['Updating…','']:!s.on?['Motors are off','b']:mv==1?['You are driving','j']:mv==2?(s.trk&&s.obs?['Following the presenter','t']:['Moving to a preset','']):s.stp?['Stopped','b']:mv==3?['Tracking is blocked','']:['Holding still',''];
 // the tracker's own words when it is talking (the head's own state wins while updating, motors off, or the page's stick)
-var T=(s.ust>0||!s.on||mv==1)?null:trkWords(s.ts);
+var T=(s.ust>0||!s.on||mv==1||s.stp)?null:trkWords(s.ts);
 if(T)H=[T.h,['','t','j','b'][T.lv]||''];
 var Wo=T?trkWho(s.ts):null;
 $('hero').innerHTML=esc(H[0])+(T&&T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'')+(Wo&&Wo.s!=H[0]?' <span class="who '+Wo.c+'">'+esc(Wo.s)+'</span>':'');$('hero').className=H[1]+(T?' lv'+(T.mv?' mv':''):'');
-$('sub').innerHTML=(T?'<span class="why">'+esc(T.d)+'</span>':'')+'<span class="n">Pan '+pos(0,s.pt)+' · Tilt '+pos(1,s.tt)+'</span>'+(T?'':mv==3?' · OBS is sending moves, ignored':s.trk&&s.obs&&mv==0?' · tracking is standing by':'');
+$('sub').innerHTML=(T?'<span class="why">'+esc(T.d)+'</span>':'')+'<span class="n">Pan '+pos(0,s.pt)+' · Tilt '+pos(1,s.tt)+'</span>'+(T?'':s.stp?' · tracking stays off until you turn on Follow the presenter':mv==3?' · OBS is sending moves, ignored':s.trk&&s.obs&&mv==0?' · tracking is standing by':'');
 $('tb').hidden=!(T&&T.pr>=0);if(T&&T.pr>=0)$('tb').firstChild.style.width=T.pr+'%';
 $('cO').className='pi '+(s.obs?'ok':'');$('cJ').className='pi '+(s.jon?'ok':'');$('cW').className='pi '+(s.rssi>=-70?'ok':'wn');
 var a='';if(s.dpw)a+='<button class="a r" onclick="go(\'system\')"><span>The device password is still the default, which is published on the internet. Change it under System, Wi-Fi.</span><em>Change</em></button>';if(!s.dp||!s.dt)a+='<button class="a r" onclick="go(\'system\')"><span>'+(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver'+(s.dp||s.dt?' is':'s are')+' not answering.</span><em>Details</em></button>';
+if(s.jft)a+='<button class="a r" onclick="go(\'system\')"><span>Joystick box stick fault. '+jftWords(s.jft)+'</span><em>Details</em></button>';
 if(s.lat>s.fw&&s.fw>0)a+='<button class="a" onclick="go(\'system\')"><span>Build '+s.lat+' is ready to install.</span><em>Update</em></button>';
 if($('al').dataset.h!=a){$('al').innerHTML=a;$('al').dataset.h=a}
 mapDraw(s);
 var top=dps(0,s.max);$('jh').textContent=top?'full stick = '+(top*s.jsc).toFixed(0)+'° per second':'';
 [].forEach.call($('feel').children,function(b){b.className=Math.abs(b.dataset.v-s.jsc)<.03?'on':''});
 for(var i=0;i<6;i++){var b=$('p'+i),at=s.ps[i]&&Math.abs(s.pp[i][0]-s.pt)<.02&&Math.abs(s.pp[i][1]-s.tt)<.02;b.className='p'+(s.ps[i]?(at?' at':''):' e');b.children[0].textContent=i+1;b.children[1].textContent=s.ps[i]?pName(i):'+ Save here';b.children[2].hidden=!s.ps[i]}
-$('trk').setAttribute('aria-checked',!!s.trk);$('trs').textContent=!s.trk?'Blocked: the head ignores OBS. Joystick and presets still work.':s.obs?'Allowed: OBS face tracking can move the head.':'Allowed, but OBS is not connected.';
+$('trk').setAttribute('aria-checked',!!s.trk);$('trs').textContent=s.stp?'Off after STOP: the head ignores OBS until this is turned on. Joystick and presets still work.':!s.trk?'Blocked: the head ignores OBS. Joystick and presets still work.':s.obs?'Allowed: OBS face tracking can move the head.':'Allowed, but OBS is not connected.';
 var n=setupDraw(s),f=feelNow();[].forEach.call($('fl3').children,function(b,i){b.className=i==f?'on':''});$('recn').textContent=s.gp>0?(f<0?'custom':'worked out for your gears'):'needs the gears';
 function sl(id,v){if(document.activeElement!=$(id))$(id).value=v}sl('max',s.max);sl('jsc',s.jsc);sl('ramp',s.ramp);
 var tp=dps(0,s.max),tt=dps(1,s.max);$('mv').textContent=tp?tp.toFixed(0)+'°/s pan'+(tt?', '+tt.toFixed(0)+'°/s tilt':''):s.max+' RPM at the motor';
@@ -402,8 +404,9 @@ function wzLive(){if(!W||!S.lm)return;var k=WZ[W.i];if((k=='pan'||k=='tilt')&&W.
 if(k=='gear'&&$('gN')&&W.m&&W.m.p0!=null){var c=W.m.a?S.tt:S.pt;$('gN').textContent=Math.abs(c-W.m.p0).toFixed(2);if(AU&&Date.now()-AUt>2500){if(Math.abs(c-AUp)<.01){wzAuto();$('gT').hidden=false}AUt=Date.now();AUp=c}}}
 // ---- live update progress
 try{U=JSON.parse(sessionStorage.x70up||'null')}catch(e){}if(U&&Date.now()-U.t0>600000)U=null;
-function upGo(){var f=function(){U={from:S.fw||0,target:S.lat||0,jon:!!S.jon,t0:Date.now(),step:1,end:''};upDraw(S);q('/fwgo')};
-if(S.lat>0&&S.fw>=S.lat&&(!S.jon||S.jfw>=S.lat))ask('Already on the newest build','Both the head and the joystick box are up to date. Install it again anyway?','Install again',f);else f()}
+// Always asked first: an update stops the camera (no tracking, no joystick) while the head restarts and installs.
+function upGo(){var f=function(){U={from:S.fw||0,target:S.lat||0,jon:!!S.jon,t0:Date.now(),step:1,end:''};upDraw(S);q('/fwgo')},same=S.lat>0&&S.fw>=S.lat&&(!S.jon||S.jfw>=S.lat);
+ask(same?'Already on the newest build':S.obs?'OBS is connected. Update now?':'Update now?',(same?'The head and the joystick box are up to date. Installing again ':'Updating ')+'stops the camera for 1 to 2 minutes: no tracking and no joystick while the head restarts and installs. Then the joystick box updates. Not during a service.',same?'Install again':'Update now',f)}
 function upDraw(s){var n=Date.now();
 if(s&&!U.end){if(s.ust==1)U.step=Math.max(U.step,2);else if(s.ust==2){U.step=3;U.pct=s.upc}else if(s.ust==3)U.step=4;else if(s.ust==4){U.end='bad';U.msg='The download failed 5 times. The head is going back to the build it had.'}
 else if(s.fw>U.from||(U.step>=2&&U.target&&s.fw>=U.target)){U.step=5;U.end='ok';U.fw=s.fw}
@@ -422,7 +425,9 @@ function evLoad(){fetch('/log').then(function(r){return r.text()}).then(function
 function dgLoad(){fetch('/diag').then(function(r){return r.text()}).then(function(t){$('dgt').textContent=t+'page: stick requests '+N.sent+' sent, '+N.ok+' answered, '+N.fail+' failed'+(N.err?' ('+N.err+')':'')+', last reply took '+N.ms+' ms\n'+navigator.userAgent}).catch(function(){$('dgt').textContent='could not load'})}
 function evSel(i){var r=document.createRange();r.selectNodeContents($(i||'evt'));var s=getSelection();s.removeAllRanges();s.addRange(r)}
 $('evd').ontoggle=function(){if(this.open)evLoad()};$('dgd').ontoggle=function(){if(this.open)dgLoad()};
-$('stop').onclick=function(){if(AU)wzAuto();X=Y=0;q('/stop')};$('trk').onclick=function(){q('/trk')};$('au').onclick=function(){q('/set?auto=1')};
+$('stop').onclick=function(){if(AU)wzAuto();X=Y=0;var c=new AbortController(),t=setTimeout(function(){c.abort()},3000);
+fetch('/stop',{signal:c.signal}).then(function(r){return r.json()}).then(show).catch(function(){offline()}).then(function(){clearTimeout(t)})};
+$('trk').onclick=function(){q('/trk?on='+(S.trk?0:1))};$('au').onclick=function(){q('/set?auto=1')};
 $('mo').onclick=function(){if(S.on)ask('Switch the motors off?','The camera is no longer held and may sag forward. Hold it if it is front-heavy.','Switch off',function(){q('/en?on=0')});else q('/en?on=1')};
 $('max').onchange=function(){q('/set?max='+this.value)};$('jsc').onchange=function(){q('/set?jsc='+this.value)};$('ramp').onchange=function(){q('/set?ramp='+this.value)};
 setInterval(function(){if(busy||hold)return;var mvg=act||X||Y;if(mvg||last){busy=true;last=mvg?1:0;var c=new AbortController(),t=setTimeout(function(){c.abort()},2500);var t0=Date.now();N.sent++;fetch('/j?x='+X.toFixed(3)+'&y='+Y.toFixed(3),{signal:c.signal}).then(function(r){return r.json()}).then(function(s){N.ok++;N.ms=Date.now()-t0;N.last=Date.now();show(s)}).catch(function(e){N.fail++;N.err=String(e&&e.name||e)}).then(function(){clearTimeout(t);busy=false;trace()})}
@@ -568,14 +573,14 @@ function trkShow(s){whoShow(s);var T=trkWords(s.ts),k=$('tk');k.hidden=!T;if(!T)
 k.className=(['','g','a','r'][T.lv]||'')+(T.mv?' mv':'');$('tkh').innerHTML=esc(T.h)+(T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'');
 $('tkd').textContent=T.d;$('tkc').textContent=T.c;$('tkc').hidden=!T.c;$('tkb').hidden=T.pr<0;if(T.pr>=0)$('tkb').firstChild.style.width=T.pr+'%'}
 function head(s){H=s;trkShow(s);var w='';if(!(s.gp>0)||!(s.gt>0))w='Gear ratios are not set on the head page, so tracking speeds are not calibrated. ';
-if(!s.trk)w+='Tracking is blocked (CW/CCW button is out). ';if(s.dpw)w+='The device password is still the default: change it on the head page (System, Wi-Fi). ';$('hw').textContent=w;
+if(!s.trk)w+=s.stp?'Tracking is off after STOP: tap the button below to allow it again. ':'Tracking is blocked (CW/CCW button is out). ';if(s.dpw)w+='The device password is still the default: change it on the head page (System, Wi-Fi). ';$('hw').textContent=w;
 $('old').hidden=!!s.v2;$('new').textContent=s.v2?'The tracker sets the movement itself: feel, speed and smoothness are chosen below, in one place.':'';$('adr').textContent='Head '+(s.ip||'?')+'   Joystick '+(s.jip||'not seen');
 if(document.activeElement!=$('tsc'))$('tsc').value=s.tsc;$('v_tsc').textContent=(+s.tsc).toFixed(2)+' x';
 if(document.activeElement!=$('tramp'))$('tramp').value=s.tramp;$('v_tramp').textContent=(+s.tramp).toFixed(1)+' s';
 $('trk').textContent=s.trk?'Face tracking allowed (tap to block)':'Face tracking BLOCKED (tap to allow)';$('trk').className=s.trk?'on':'sv'}
 $('tsc').oninput=function(){$('v_tsc').textContent=(+this.value).toFixed(2)+' x'};$('tsc').onchange=function(){q('/set?tsc='+this.value).then(function(){if(SRC)paint()})};
 $('tramp').oninput=function(){$('v_tramp').textContent=(+this.value).toFixed(1)+' s'};$('tramp').onchange=function(){q('/set?tramp='+this.value)};
-$('trk').onclick=function(){q('/trk')};
+$('trk').onclick=function(){q('/trk?on='+(H.trk?0:1))};
 setInterval(function(){q('/s')},1500);q('/s');
 // ---- SHA-256 (the page is plain http, so the browser's own crypto is not available) ----
 function sha(str){var m=new TextEncoder().encode(str),l=m.length,n=((l+8)>>6)+1,w=new Uint32Array(n*16),i,j;
