@@ -86,14 +86,21 @@ void saveSpan(const AxisIn &x) { String k = x.key; prefs.putInt((k + "lo").c_str
 // A sensor reading at the very end of the scale (0 V or 3.3 V) is a broken 3V3 or GND wire, not the stick: it would
 // otherwise drive the camera at full speed and teach the box a wrong range. That sensor then counts as centred and
 // teaches nothing until it has read in range, at rest, for half a second. The other sensor keeps working.
+// Some sticks do reach the end of the scale when pushed fully (the ESP32 reads anything above about 3.1 V as 4095 and
+// anything below about 0.1 V as 0). So on a side where the box has already seen this stick come within RAIL_NEAR
+// counts of the end, a reading at the end is a full push, as it always was; elsewhere it is a fault.
 const int RAIL_LO = 20, RAIL_HI = 4075;      // ADC counts, average of 32 readings
+const int RAIL_NEAR = 300;
 uint8_t sensorFaults() { return (A.bad ? 1 : 0) | (B.bad ? 2 : 0); }   // as sent to the head: 1 top, 2 side
+bool stickReaches(const AxisIn &x, int raw) {
+  return raw > RAIL_HI ? x.centre + x.hi >= RAIL_HI - RAIL_NEAR : x.centre - x.lo <= RAIL_LO + RAIL_NEAR;
+}
 
 // Stick position from -1 to 1. Learns the furthest it has ever been pushed each way.
 float readAxis(AxisIn &x) {
   const int raw = readAvg(x.pin), d = raw - x.centre;
   const uint32_t now = millis();
-  if (raw < RAIL_LO || raw > RAIL_HI) {
+  if ((raw < RAIL_LO || raw > RAIL_HI) && (x.bad || !stickReaches(x, raw))) {
     if (!x.bad) { x.bad = true; Serial.printf("The %s sensor reads %d, at the end of the scale: a loose wire? Ignored for now.\n", x.name, raw); }
     x.okSince = 0;
     return 0;
