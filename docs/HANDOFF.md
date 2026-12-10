@@ -131,7 +131,7 @@ Both firmwares live in the public repository [bigmes-rgb/x70-head](https://githu
 
 **Joystick box (`x70_joystick/x70_joystick.ino`)**
 
-- Reads the original proportional stick on two ADC pins, learns its range, low-pass filters it (0.55) with push/let-go hysteresis 0.085/0.045, and sends it to the head over UDP.
+- Reads the original proportional stick on two ADC pins, learns its range, low-pass filters it (0.55) with push/let-go hysteresis 0.09/0.045, and sends it to the head over UDP. 0.09 is also the head's dead band for the box (`JOY_DEAD` / `JOY_BOX_DEAD`). A push that stays inside the dead band for 1 s, or stays still just outside it (under 0.18) for 10 s, counts as let go, so a stick resting off centre cannot hold tracking off. Forgetting the learned range needs both buttons pressed at the same moment and held 5 s; a button or switch that was already in never counts.
 - Its axis directions can be flipped from the head's setup wizard (`F` message), saved in the box.
 - Wi-Fi power saving is off on both boards for steady timing (`radioAwake`).
 

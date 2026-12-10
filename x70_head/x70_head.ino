@@ -70,6 +70,7 @@ const float    SLOW_CAP_RPM   = 20;    // top motor speed while an axis has no t
 const float    STOP_TIME      = 0.5f;  // seconds to brake from top speed when coming up to a limit
 const uint32_t MANUAL_HOLD_MS = 3000;  // joystick beats face tracking for this long after you let go
 const uint32_t DEADMAN_MS     = 600;   // joystick page gone quiet -> stop
+const float    JOY_BOX_DEAD   = 0.09f; // joystick box: a reading below this is the stick at rest (JOY_DEAD in the box, the same)
 const uint32_t VISCA_DEADMAN_MS = 3000; // OBS / tracker gone quiet while it had the head moving -> stop
 const uint32_t V2_DEADMAN_MS = 600;     // the same for protocol 2, which sends 25-50 commands a second -> ease to a stop
 const uint32_t FINE_DEADMAN_MS = 1500;  // the same for exact speeds (06 7E): repeated every 0.4 s, or after a reply wait of up to 0.7 s
@@ -740,7 +741,10 @@ void tellJoystick(const char *msg) {          // straight to the box if its addr
 
 // ---------------- joystick input (page and joystick box) ----------------
 void joyInput(float x, float y, int who) {              // x, y from -1 to 1; who: 0 = the page, 1 = the joystick box
-  auto curve = [](float u) { float m = fabsf(u); if (m < 0.06f) return 0.0f; m = (m - 0.06f) / 0.94f; return (u < 0 ? -1.0f : 1.0f) * m * m; };   // even build-up: fine near the middle without a sudden surge at the end of the stick's travel
+  // A box reading inside the box's dead band is its stick at rest: it moves nothing and does not hold off face tracking
+  // (a stick resting a little off centre used to keep "joystick in hand" for good). The curve itself is unchanged.
+  const float dead = who == 1 ? JOY_BOX_DEAD : 0.06f;
+  auto curve = [dead](float u) { float m = fabsf(u); if (m < dead) return 0.0f; m = (m - 0.06f) / 0.94f; return (u < 0 ? -1.0f : 1.0f) * m * m; };   // even build-up: fine near the middle without a sudden surge at the end of the stick's travel
   stickCmd[who][0] = curve(constrain(x, -1.0f, 1.0f)) * maxSps() * joyScale; stickCmd[who][1] = curve(constrain(y, -1.0f, 1.0f)) * maxSps() * joyScale;
   stickMs[who] = lastWebMs = millis(); stickCount[who]++;
   if (stickCmd[who][0] != 0 || stickCmd[who][1] != 0) { manualUntil = lastWebMs + MANUAL_HOLD_MS; lastInputMs = lastWebMs; }

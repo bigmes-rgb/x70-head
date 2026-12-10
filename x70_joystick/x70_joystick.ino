@@ -14,7 +14,8 @@
 
   First power-up: leave the stick alone for 3 seconds (it learns the centre), then push it fully
   left, right, up and down once (it learns the range and remembers it).
-  Reset what it learned: hold both buttons for 5 seconds.
+  Reset what it learned: press both buttons at the same moment and hold them for 5 seconds
+  (if the CW/CCW switch is already in, click it out first).
 
   Wi-Fi: nothing to type here. On first start the box makes its own Wi-Fi "X70-Joystick" (password x70head123).
   Join it, open http://192.168.4.1 and enter the same network the head is on.
@@ -52,6 +53,7 @@ const int PIN_BTN2 = 26;     // CW/CCW button
 const int PIN_LED = 2;       // on-board LED: on = connected to Wi-Fi
 const int HEAD_PORT = 52380;
 const int MIN_SPAN = 250;    // smallest stick range believed before it has learned the real one (ADC counts)
+const float JOY_DEAD = 0.09f; // a reading below this is the stick at rest; the head's dead band for the box is the same (JOY_BOX_DEAD)
 
 WiFiUDP udp;
 WiFiUDP cmdUdp;                          // the head tells the box to update on port 52379
@@ -398,7 +400,19 @@ void loop() {
     static float fx = 0, fy = 0; static bool pushed = false;
     fx += 0.55f * (x - fx); fy += 0.55f * (y - fy); x = fx; y = fy;
     float mag = fmaxf(fabsf(x), fabsf(y));
-    if (pushed ? mag < 0.045f : mag > 0.085f) pushed = !pushed;
+    if (pushed ? mag < 0.045f : mag > JOY_DEAD) pushed = !pushed;
+    // A stick that comes to rest a little off its centre must count as let go, or the head keeps "joystick in hand"
+    // and face tracking stays off. Pushed but inside the dead band for 1 s: let go. Pushed less than twice the dead
+    // band (the head barely moves there) and held still for 10 s: let go, and pushed again only once it moves on
+    // from there or comes back to the centre.
+    static uint32_t inBandSince = 0, stillSince = 0; static float sx = 0, sy = 0, rx = 0, ry = 0; static bool offRest = false;
+    if (offRest && (mag < 0.045f || fmaxf(fabsf(x - rx), fabsf(y - ry)) > JOY_DEAD)) offRest = false;
+    if (offRest) pushed = false;
+    if (!pushed || mag >= JOY_DEAD) inBandSince = 0;
+    else if (inBandSince == 0) inBandSince = now | 1;
+    else if (now - inBandSince >= 1000) pushed = false;
+    if (!pushed || mag >= 2 * JOY_DEAD || fmaxf(fabsf(x - sx), fabsf(y - sy)) > 0.04f) { sx = x; sy = y; stillSince = now; }
+    else if (now - stillSince >= 10000) { pushed = false; offRest = true; rx = x; ry = y; Serial.println(F("The stick rests a little off its centre: counted as let go")); }
     bool moving = pushed;
     // After start-up, and after the Wi-Fi comes back, nothing is sent until the stick has been seen at rest for half
     // a second. A stick that reads "pushed" at that moment is a fault, not a command.
@@ -431,10 +445,17 @@ void loop() {
     b2.last = in2; trkEdgeMs = now; trkWanted = in2 != trkInvert;
     if (wifi) sendEvent(trkWanted ? "T,1" : "T,0");
   }
-  bool both = digitalRead(PIN_BTN1) == LOW && digitalRead(PIN_BTN2) == LOW;
-  if (!both) bothSince = now;
-  else if (now - bothSince > 5000) {                              // both held 5 s: forget the learned range
-    bothSince = now; A.lo = A.hi = B.lo = B.hi = MIN_SPAN; saveSpan(A); saveSpan(B);
+  // Forget the learned range: both buttons pressed at the same moment (within 1 s) and held 5 s. Both presses must be
+  // new, so a thumb resting on POWER, a button left clicked in or the CW/CCW switch left in (tracking allowed) never
+  // starts it, and a button already down at power-up never counts. Once per press.
+  static uint32_t down1 = 1, down2 = 1;           // when each button went down; 0 = up, 1 = down since power-up or already used
+  const bool d1 = digitalRead(PIN_BTN1) == LOW, d2 = digitalRead(PIN_BTN2) == LOW;
+  down1 = !d1 ? 0 : down1 != 0 ? down1 : (now | 2);
+  down2 = !d2 ? 0 : down2 != 0 ? down2 : (now | 2);
+  const bool together = down1 > 1 && down2 > 1 && abs((int32_t)(down1 - down2)) < 1000;
+  if (!together) bothSince = now;
+  else if (now - bothSince > 5000) {
+    down1 = down2 = 1; A.lo = A.hi = B.lo = B.hi = MIN_SPAN; saveSpan(A); saveSpan(B);
     Serial.println(F("Stick range forgotten. Push it fully each way once."));
   }
 }
