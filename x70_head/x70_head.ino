@@ -189,11 +189,17 @@ float stepsPerDeg(const Axis &x) { return x.gear * STEPS_PER_TURN / 360.0f; }
 // Full-stick speed, motor steps/s (still capped by capSps). Gears not known: as before, a share of the top speed.
 float joyTopSps(const Axis &x) { return x.gear > 0 ? x70joy::top_widths(joyScale) * joyWidthDeg() * stepsPerDeg(x) : maxSps() * joyScale; }
 
+// The head counts motor steps and has no sensor: a camera moved by hand (or sagging) while the motors were off moves
+// presets and limits with it. Motors back on after 3 s or more off (not the first start): say so, quietly, until the
+// operator says it did not move or sets a limit again. Kept across a restart.
+bool mayHaveMoved = false;
+uint32_t motorsOffMs = 0; bool motorsEverOn = false;
 // ---------------- saved settings ----------------
 String k(const Axis &x, const char *what) { String s; s += x.key; s += what; return s; }
 void loadAll() {
   prefs.begin("x70head", false);
   setupDone = prefs.getInt("sd", 0);
+  mayHaveMoved = prefs.getBool("mv", false);
   joyScale = prefs.getFloat("jsc", 0.5f); maxRpm = prefs.getFloat("max", 120); ramp = prefs.getFloat("ramp", 1.0f);
   joyWidthKept = prefs.getFloat("jfov", 0);
   trackScale = prefs.getFloat("tsc", 0.2f); trackRamp = prefs.getFloat("tramp", 0.5f);
@@ -341,6 +347,12 @@ void setMotors(bool on) {
   Lock l;
   if (!on) { stickClear(); for (Axis *x : AX) { if (x->st) x->st->forceStop(); x->v = x->a = 0; x->going = false; x->webCmd = x->viscaCmd = 0; } }
   digitalWrite(EN_PIN, on ? LOW : HIGH);
+  if (!on && motorsOn) motorsOffMs = millis();
+  if (on && !motorsOn && motorsEverOn && motorsOffMs != 0 && millis() - motorsOffMs >= 3000 && !mayHaveMoved) {
+    mayHaveMoved = true; prefs.putBool("mv", true);
+    ev("motors on after %lu s off: if the camera moved meanwhile, presets and limits are off by as much", (unsigned long)((millis() - motorsOffMs) / 1000));
+  }
+  if (on) motorsEverOn = true;
   motorsOn = on;
 }
 
@@ -823,7 +835,7 @@ void sendStatus() {
   snprintf(b, sizeof b,
     "{\"on\":%d,\"trk\":%d,\"src\":%d,\"pd\":%.2f,\"td\":%.2f,\"pt\":%.3f,\"tt\":%.3f,\"gp\":%.2f,\"gt\":%.2f,\"pl\":%d,\"tl\":%d,\"dp\":%d,\"dt\":%d,"
     "\"max\":%d,\"ramp\":%.1f,\"tsc\":%.2f,\"tramp\":%.1f,\"rssi\":%d,\"ps\":[%d,%d,%d,%d,%d,%d],\"fw\":%d,\"auto\":%d,\"lat\":%d,\"jfw\":%d,\"jon\":%d,\"ip\":\"%s\",\"jip\":\"%s\",\"ust\":%d,\"upc\":%d,\"utry\":%d,\"chk\":%d,\"obs\":%d,\"jsc\":%.2f,\"heap\":%d,\"blk\":%d,\"msg\":\"%s\",\"sd\":%d,\"inv\":[%d,%d],\"lm\":[%d,%d,%d,%d],\"lv\":[%.3f,%.3f,%.3f,%.3f],"
-    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d,\"jft\":%d,\"jw\":%.1f,\"jws\":%d}",
+    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d,\"jft\":%d,\"jw\":%.1f,\"jws\":%d,\"mv\":%d}",
     motorsOn, trackingOn, src, stepsToDeg(pan, pp), stepsToDeg(tilt, tp), pp / STEPS_PER_TURN, tp / STEPS_PER_TURN, pan.gear, tilt.gear,
     limited(pan), limited(tilt), pan.found, tilt.found, (int)maxRpm, ramp, trackScale, trackRamp, (int)WiFi.RSSI(),
     presetSet[0], presetSet[1], presetSet[2], presetSet[3], presetSet[4], presetSet[5],
@@ -850,7 +862,7 @@ void sendStatus() {
     (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyFault : 0,
     // the picture width the sticks work in, degrees (0: pan gear not known, the sticks work as before) and where it
     // came from (2 the tracker now, 1 remembered, 0 assumed 9)
-    pan.gear > 0 ? jw : 0.0f, jws);
+    pan.gear > 0 ? jw : 0.0f, jws, (int)mayHaveMoved);
   web.send(200, "application/json", b);
 }
 
@@ -884,6 +896,7 @@ void webSetup() {
   web.on("/en", []() { setMotors(web.arg("on") == "1"); sendStatus(); });
   web.on("/set", []() {
     if (web.hasArg("sd"))   { setupDone = web.arg("sd").toInt() & 7; prefs.putInt("sd", setupDone); }
+    if (web.hasArg("mvok") && mayHaveMoved) { mayHaveMoved = false; prefs.putBool("mv", false); ev("camera position: operator says it did not move (presets and limits kept)"); }
     if (web.hasArg("jsc"))  { joyScale = constrain(web.arg("jsc").toFloat(), 0.05f, 1.0f); prefs.putFloat("jsc", joyScale); }
     if (web.hasArg("max"))  { maxRpm = constrain(web.arg("max").toFloat(), 10.0f, 300.0f); prefs.putFloat("max", maxRpm); }
     if (web.hasArg("tsc"))   { trackScale = constrain(web.arg("tsc").toFloat(), 0.05f, 1.0f); prefs.putFloat("tsc", trackScale); }
@@ -902,6 +915,7 @@ void webSetup() {
     if (x.st) {
       Lock l;
       long pos = x.st->getCurrentPosition();
+      if (mayHaveMoved) { mayHaveMoved = false; prefs.putBool("mv", false); }   // limits set again: answered
       if (e == "c") x.hasLo = x.hasHi = false;
       else {
         bool userHigh = (e == "r" || e == "u");                 // right / up = the + end as you see it
