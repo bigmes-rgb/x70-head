@@ -29,6 +29,12 @@ jobs:
       - name: The motion profile is the plugin's (same algorithm)
         run: |
           grep -q "COPY of obs-face-tracker/src/x70-motion-profile.hpp" x70_head/x70_motion_profile.h
+      - name: Joystick feel test (PC)
+        # The sticks' curve and jerk-limited follow (x70_joystick_feel.h) with the box's and the page's timing: no
+        # speed steps, the right top speed, nothing moves at rest, and tracking moves word for word as before.
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/joystick_feel_test.cpp -o joystick_feel_test
+          ./joystick_feel_test x70_head/x70_head.ino
       - name: Compile head
         run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --warnings default x70_head
       - name: Compile joystick box

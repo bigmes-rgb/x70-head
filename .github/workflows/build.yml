@@ -33,6 +33,12 @@ jobs:
           arduino-cli lib install TMCStepper@0.7.3 FastAccelStepper@2.0.1
           arduino-cli core list
           arduino-cli lib list
+      - name: Joystick feel test (PC)
+        # The sticks' curve and jerk-limited follow (x70_joystick_feel.h) with the box's and the page's timing: no
+        # speed steps, the right top speed, nothing moves at rest, and tracking moves word for word as before.
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/joystick_feel_test.cpp -o joystick_feel_test
+          ./joystick_feel_test x70_head/x70_head.ino
       - name: Stamp build number
         run: |
           sed -i "s/^#define FW_BUILD 0 /#define FW_BUILD ${{ github.run_number }} /" x70_head/x70_head.ino x70_joystick/x70_joystick.ino

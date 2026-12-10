@@ -150,7 +150,7 @@ nav a svg{display:block;margin:0 auto 2px;width:22px;height:22px;fill:none;strok
 <div class="ch3" id="fl3"><button data-f="0">Calm</button><button data-f="1">Balanced</button><button data-f="2">Lively</button></div>
 <details style="margin-top:12px"><summary><span style="font-size:13px;color:var(--dm)">Exact numbers</span></summary>
 <div class="f"><label>Top speed <b class="n" id="mv"></b></label><input id="max" type="range" min="10" max="300" step="5"><small>The ceiling for everything: joystick, presets and tracking.</small></div>
-<div class="f"><label>Joystick speed <b class="n" id="jv"></b></label><input id="jsc" type="range" min="0.05" max="1" step="0.05"><small>How fast the camera turns with the stick fully over. Precise / Normal / Fast on the Control tab set this too.</small></div>
+<div class="f"><label>Joystick speed <b class="n" id="jv"></b></label><input id="jsc" type="range" min="0.05" max="1" step="0.05"><small id="jsd">How fast the camera turns with the stick fully over. Precise / Normal / Fast on the Control tab set this too.</small></div>
 <div class="f"><label>Smoothness <b class="n" id="rv"></b></label><input id="ramp" type="range" min="0.2" max="3" step="0.1"><small>Higher = gentler starts and stops, slower to react.</small></div></details></div>
 <div class="c"><details><summary><span class="lb">Advanced calibration</span></summary>
 <div class="row" style="margin-top:12px"><button onclick="q('/set?invp=1')">Flip left / right</button><button onclick="q('/set?invt=1')">Flip up / down</button></div>
@@ -224,6 +224,14 @@ function pName(n){return S.pn&&S.pn[n]?S.pn[n]:'Preset '+(n+1)}
 function pEdit(n){var set=S.ps[n],sv=function(v){q('/p?n='+n+'&save=1&name='+encodeURIComponent(v))};
 if(!set)sheet({t:'Save preset '+(n+1),p:'The camera will come back to exactly where it points now. Give it a name you will recognise.',v:'',ph:'e.g. Pulpit, Choir, Wide',b:[['Save this aim','pr',sv]]});
 else sheet({t:pName(n),p:'Change the name here, then choose what to do.',v:S.pn[n]||'',ph:'Name',b:[['Rename','',function(v){q('/p?n='+n+'&name='+encodeURIComponent(v))}],['Replace with where the camera points now','pr',sv],['Delete this preset','',function(){q('/p?n='+n+'&clear=1')}]]})}
+// ---- the joystick's full speed, worked out as the head does it: Precise / Normal / Fast = 0.4 / 1 / 2 picture
+// widths a second (the width from OBS, else the last one OBS sent, else 9°), never past the top speed. Without the
+// gears: a share of the top speed, as before.
+function joyTop(s){var top=dps(0,s.max);if(!top)return null;var w=s.jw>0?s.jw:9,n=s.jsc*2;return{n:n,d:Math.min(top,n*w),cap:n*w>top}}
+function widths(n){n=+n.toFixed(1);return n+(n==1?' picture width':' picture widths')}
+function joyWords(s){var j=joyTop(s);if(!j)return Math.round(s.jsc*100)+' % of top speed';return j.cap?j.d.toFixed(0)+'°/s (top speed)':widths(j.n)+' a second · '+j.d.toFixed(0)+'°/s'}
+// seconds the stick takes to reach full speed: about 1.1 x Smoothness + 0.1 s with the gears known, 2 x without
+function fullIn(r){return(S.gp>0?r*1.1+.1:r*2).toFixed(1)}
 // ---- recommended movement feel, worked out from the gears
 var FEEL=[['Calm',40,12,1.4],['Balanced',60,20,1.0],['Lively',90,35,0.6]];
 // Movement feel owns the top speed and the smoothness. The joystick's own speed belongs to Precise / Normal / Fast
@@ -305,14 +313,15 @@ if(s.jft)a+='<button class="a r" onclick="go(\'system\')"><span>Joystick box sti
 if(s.lat>s.fw&&s.fw>0)a+='<button class="a" onclick="go(\'system\')"><span>Build '+s.lat+' is ready to install.</span><em>Update</em></button>';
 if($('al').dataset.h!=a){$('al').innerHTML=a;$('al').dataset.h=a}
 mapDraw(s);
-var top=dps(0,s.max);$('jh').textContent=top?'full stick = '+(top*s.jsc).toFixed(0)+'° per second':'';
-[].forEach.call($('feel').children,function(b){b.className=Math.abs(b.dataset.v-s.jsc)<.03?'on':''});
+$('jh').textContent=joyTop(s)?'full stick = '+joyWords(s):'';
+[].forEach.call($('feel').children,function(b){b.className=Math.abs(b.dataset.v-s.jsc)<.03?'on':'';b.title=s.gp>0?widths(b.dataset.v*2)+' a second at full stick':''});
 for(var i=0;i<6;i++){var b=$('p'+i),at=s.ps[i]&&Math.abs(s.pp[i][0]-s.pt)<.02&&Math.abs(s.pp[i][1]-s.tt)<.02;b.className='p'+(s.ps[i]?(at?' at':''):' e');b.children[0].textContent=i+1;b.children[1].textContent=s.ps[i]?pName(i):'+ Save here';b.children[2].hidden=!s.ps[i]}
 $('trk').setAttribute('aria-checked',!!s.trk);$('trs').textContent=s.stp?'Off after STOP: the head ignores OBS until this is turned on. Joystick and presets still work.':!s.trk?'Blocked: the head ignores OBS. Joystick and presets still work.':s.obs?'Allowed: OBS face tracking can move the head.':'Allowed, but OBS is not connected.';
 var n=setupDraw(s),f=feelNow();[].forEach.call($('fl3').children,function(b,i){b.className=i==f?'on':''});$('recn').textContent=s.gp>0?(f<0?'custom':'worked out for your gears'):'needs the gears';
 function sl(id,v){if(document.activeElement!=$(id))$(id).value=v}sl('max',s.max);sl('jsc',s.jsc);sl('ramp',s.ramp);
 var tp=dps(0,s.max),tt=dps(1,s.max);$('mv').textContent=tp?tp.toFixed(0)+'°/s pan'+(tt?', '+tt.toFixed(0)+'°/s tilt':''):s.max+' RPM at the motor';
-$('jv').textContent=tp?(tp*s.jsc).toFixed(0)+'°/s':Math.round(s.jsc*100)+' % of top speed';$('rv').textContent='full speed in '+(s.ramp*2).toFixed(1)+' s';
+$('jv').textContent=joyWords(s);$('rv').textContent='full speed in '+fullIn(s.ramp)+' s';
+$('jsd').textContent='How fast the camera turns with the stick fully over'+(s.gp>0?', in widths of the picture: Precise 0.4, Normal 1, Fast 2 a second. Picture width '+(s.jw>0?s.jw:9).toFixed(1)+'° '+['(not known yet: OBS sends it once the camera is calibrated)','(the last one OBS sent)','(from OBS)'][s.jws|0]:'. Precise / Normal / Fast on the Control tab set this too.');
 if(document.activeElement!=$('gp')&&document.activeElement!=$('gt')){$('gp').value=s.gp;$('gt').value=s.gt}
 var h=health(s),bad=h.filter(function(x){return x[0]!='ok'}).length,hh='';h.forEach(function(x){hh+='<div class="hl '+x[0]+'"><span>'+esc(x[1])+(x[2]?'<small>'+esc(x[2])+'</small>':'')+'</span></div>'});
 if($('hl').dataset.h!=hh){$('hl').innerHTML=hh;$('hl').dataset.h=hh}$('hls').textContent=bad?bad+' to look at':'all good';$('nh').hidden=!(s.lat>s.fw&&s.fw>0)&&s.dp&&s.dt;
@@ -382,7 +391,7 @@ else wzSet('<span class="lb">Step 3 of 6 · Gears · '+nm+'</span><h2>Let the he
 '<button id="gA" class="pr bw" style="padding:22px;font-size:18px;margin-top:10px" onclick="wzAuto()">Start turning</button><div class="row" style="margin-top:8px"><button onclick="wzNudge(-1)">◂ back a little</button><button onclick="wzNudge(1)">a little more ▸</button></div><div class="rd" style="margin-top:14px"><span>motor turns so far <b class="n" id="gN">0.00</b></span></div><div class="tip" id="gT" hidden>The motor is not moving. If the head is at a travel limit, tap Start over, aim the other way and measure from there.</div>',
 '<button class="pr" onclick="wzGearDone()">Done, it has '+(ax?'tilted':'turned')+' '+m.g+'°</button><button class="gh" onclick="AU=0;X=Y=0;W.m.p0=null;wzDraw()">Start over</button>')}
 if(k=='feel'){var o='',cur=feelNow();if(!(s.gp>0)){wzSet('<span class="lb">Step 6 of 6 · Movement feel</span><h2>The gears are needed for this step.</h2><p>Without them the head cannot work out speeds in degrees per second. You can still set speeds by hand on the Setup tab.</p>','<button class="pr" onclick="W.i=2;W.s=0;W.m=null;wzDraw()">Go to gears</button>'+SK);return}
-FEEL.forEach(function(f,i){var v=feel(i);o+='<button class="opt'+(i==cur?' on':'')+'" onclick="feelSet('+i+');setTimeout(wzDraw,400)"><b>'+f[0]+(i==1?' · recommended':'')+'</b><small>'+['Slow, graceful moves for a seated sermon and a tight shot.','A natural pace for most services.','Quick moves for an active stage and a wide shot.'][i]+' Top speed '+(v.max*6/s.gp).toFixed(0)+'°/s, full speed after '+(v.ramp*2).toFixed(1)+' s.</small></button>'});
+FEEL.forEach(function(f,i){var v=feel(i);o+='<button class="opt'+(i==cur?' on':'')+'" onclick="feelSet('+i+');setTimeout(wzDraw,400)"><b>'+f[0]+(i==1?' · recommended':'')+'</b><small>'+['Slow, graceful moves for a seated sermon and a tight shot.','A natural pace for most services.','Quick moves for an active stage and a wide shot.'][i]+' Top speed '+(v.max*6/s.gp).toFixed(0)+'°/s, full speed after '+fullIn(v.ramp)+' s.</small></button>'});
 wzSet('<span class="lb">Step 6 of 6 · Movement feel</span><h2>How should the camera move?</h2><p>Worked out for your gears. Pick one and try it on the stick; change it any time.</p>'+o+PAD,NX+(cur<0?'Keep my own numbers':'Finish')+'</button>')}
 if(k=='done'){var st=steps(s),n=st.filter(function(x){return x[2]}).length,l='';st.forEach(function(x){l+='<div class="hl '+(x[2]?'':'wn')+'"><span>'+x[0]+'<small>'+esc(x[1])+'</small></span></div>'});
 wzSet('<h2>'+(n==6?'The head is ready.':'Saved. '+(6-n)+' step'+(n==5?'':'s')+' still open.')+'</h2><p>'+(n==6?'It knows its directions, its centre, how far it may travel and how fast to move. Save a few presets next: aim, then tap an empty preset.':'You can finish the open ones any time from the Setup tab.')+'</p><div class="c" style="margin-top:8px">'+l+'</div>','<button class="pr" onclick="$(\'wzx\').onclick();go(\'control\')">Go to the controls</button>')}}
