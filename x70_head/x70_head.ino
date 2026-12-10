@@ -93,6 +93,7 @@ volatile int updStage = 0, updPct = 0, updTry = 0;   // 1 connecting, 2 download
 bool autoUpdate = false;                  // check GitHub by itself and install new builds while the head is idle (off by
                                           // default: equipment that may be on air never updates itself; never while OBS is connected)
 uint32_t lastInputMs = 0;                // last joystick / OBS command
+uint32_t boxUpdUntil = 0;                // the joystick box may be told to update until then (after an Update both)
 String fwMsg = "";
 
 struct Axis {
@@ -715,7 +716,7 @@ void updateTask(void *) {
     WiFiClientSecure c; c.setInsecure();
     String url = (attempt % 2) ? String(FW_SITE) + FW_FILE + "?t=" + String(esp_random()) : String(FW_BASE) + FW_FILE;   // installer site first, release link as the fallback
     t_httpUpdate_return r = httpUpdate.update(c, url);
-    if (r == HTTP_UPDATE_OK) { updPct = 100; updStage = 3; delay(2500); ESP.restart(); }
+    if (r == HTTP_UPDATE_OK) { updPct = 100; updStage = 3; prefs.putBool("boxupd", true); delay(2500); ESP.restart(); }   // the box follows
     char tls[80] = ""; int te = c.lastError(tls, sizeof tls);       // the exact reason the secure connection gave, for diagnosis
     err = httpUpdate.getLastErrorString(); if (te) { err += " / "; err += tls; }
     err.replace("\"", "'");
@@ -1047,6 +1048,7 @@ void setup() {
     if (joined) updMode = true; else prefs.putString("updmsg", "Update failed: the head could not join the Wi-Fi");
   }
   fwMsg = prefs.getString("updmsg", ""); if (fwMsg.length()) prefs.remove("updmsg");
+  if (!updMode && prefs.getBool("boxupd", false)) { prefs.remove("boxupd"); boxUpdUntil = millis() + 600000UL; }   // just updated: the box may follow for 10 min
   if (updMode) { webSetup(); xTaskCreate(updateTask, "update", 16384, NULL, 1, NULL); return; }
   ArduinoOTA.setHostname("x70head");                     // also starts the x70head.local name
   ArduinoOTA.setPassword(devPass.c_str());
@@ -1112,23 +1114,33 @@ void loop() {
   if (now - lastDrvCheck > 1000UL && !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0) {
     lastDrvCheck = now; driverWatch();
   }
-  // Quiet: nothing moving or asked for, OBS not connected (it may be streaming), and nothing for 5 minutes.
-  bool quiet = !obsUp && !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0 &&
-               ((lastInputMs == 0 && lastMoveMs == 0) || (now - lastInputMs > 300000UL && now - lastMoveMs > 300000UL));
+  // Quiet = not in use: OBS not connected (it may be streaming), nothing moving or asked for, and for 5 minutes (or
+  // since power-up) no stick or tracking move, no movement and no speed command from any camera control.
+  bool still = !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0;
+  auto idle5 = [now](uint32_t t) { return t == 0 || now - t > 300000UL; };
+  bool quiet = !obsUp && still && idle5(lastInputMs) && idle5(lastMoveMs) && idle5(viscaLastMs);
   if (online && quiet && now > 45000UL && (lastCheck == 0 || now - lastCheck > 600000UL)) {
     lastCheck = now;
     startCheck(true);
   }
   if (chkState == 2) {                                                     // the answer from GitHub has arrived
     if (chkErr[0]) fwMsg = chkErr; else { latestBuild = chkBuild; fwMsg = ""; }
-    if (chkAuto && !chkErr[0] && autoUpdate && FW_BUILD > 0 && latestBuild > FW_BUILD) { Serial.printf("New build %d found: updating\n", latestBuild); updateRequested = true; }
+    if (chkAuto && quiet && !chkErr[0] && autoUpdate && FW_BUILD > 0 && latestBuild > FW_BUILD) { Serial.printf("New build %d found: updating\n", latestBuild); updateRequested = true; }
     chkState = 0;
   }
-  // joystick box still on an older build (it was off during the last update): tell it again, at most every 5 minutes
-  bool still = !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0;
-  if (online && still && joyBuild > 0 && (int32_t)(now - joySeenMs) < 6000 &&
-      (joyBuild < FW_BUILD || (quiet && autoUpdate && joyBuild < latestBuild)) &&            // the two always run the same build
-      (lastJoyNudge == 0 || now - lastJoyNudge > 300000UL)) { lastJoyNudge = now; for (int i = 0; i < 3; i++) { tellJoystick("U"); delay(30); } }
+  // The joystick box on an older build than the head (it was off during the last update): tell it to update itself.
+  // Its stick does nothing for the minute that takes, so only while the head is not in use (quiet, above) or in the
+  // 10 minutes after an update someone asked for (Update both), never while the head's own new build is on trial, and
+  // at most 3 times a power-up, 5 minutes apart, so a box whose update keeps failing is left alone after that.
+  static int boxNudges = 0;
+  bool boxBehind = joyBuild > 0 && (int32_t)(now - joySeenMs) < 6000 &&
+                   (joyBuild < FW_BUILD || (quiet && autoUpdate && joyBuild < latestBuild));   // the two run the same build
+  bool boxMayUpdate = quiet || (boxUpdUntil != 0 && (int32_t)(boxUpdUntil - now) > 0);
+  if (online && still && boxBehind && boxMayUpdate && !otaTrial && boxNudges < 3 && (lastJoyNudge == 0 || now - lastJoyNudge > 300000UL)) {
+    lastJoyNudge = now; boxNudges++;
+    ev("joystick box on build %d: told to update itself (%s)", joyBuild, quiet ? "head not in use" : "after Update both");
+    for (int i = 0; i < 3; i++) { tellJoystick("U"); delay(30); }
+  }
   if (updateRequested && !headMoving() && chkState == 0) {
     updateRequested = false;
     requestUpdateRestart();                    // the head goes first; the joystick box is told once the head is back (below)

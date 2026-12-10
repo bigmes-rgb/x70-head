@@ -162,7 +162,7 @@ nav a svg{display:block;margin:0 auto 2px;width:22px;height:22px;fill:none;strok
 <div class="c"><div class="ch"><span class="lb">Health check</span><small id="hls"></small></div><div id="hl"></div></div>
 <div class="c"><div class="ch"><span class="lb">Software</span><small id="ck" hidden><i class="spin"></i> asking GitHub…</small></div><dl id="fw"></dl>
 <div class="row" style="margin-top:12px"><button onclick="$('ck').hidden=false;q('/fw')">Check</button><button class="pr" id="upb" onclick="upGo()">Update both</button></div>
-<button class="sw" id="au" role="switch" style="margin-top:12px"><span><b>Update automatically</b><small>Installs new builds when the head is idle.</small></span><span class="tg"></span></button></div>
+<button class="sw" id="au" role="switch" style="margin-top:12px"><span><b>Update automatically</b><small>Installs new builds only when OBS is not connected and nobody has used the head for 5 minutes.</small></span><span class="tg"></span></button></div>
 <div class="c"><div class="ch"><span class="lb">Network</span></div><dl id="nw"></dl><button class="lk" onclick="location.href='/wifi'">Wi-Fi networks and password</button></div>
 <div class="c"><details id="evd"><summary><span class="lb">Recent events</span></summary><pre id="evt">loading…</pre><div class="row"><button onclick="evLoad()">Refresh</button><button onclick="evSel()">Select all to copy</button></div></details></div>
 <div class="c"><details id="dgd"><summary><span class="lb">Diagnostics</span></summary><pre id="dgt">loading…</pre><div class="row"><button onclick="dgLoad()">Refresh</button><button onclick="evSel('dgt')">Select all to copy</button></div></details></div>
@@ -402,8 +402,9 @@ function wzLive(){if(!W||!S.lm)return;var k=WZ[W.i];if((k=='pan'||k=='tilt')&&W.
 if(k=='gear'&&$('gN')&&W.m&&W.m.p0!=null){var c=W.m.a?S.tt:S.pt;$('gN').textContent=Math.abs(c-W.m.p0).toFixed(2);if(AU&&Date.now()-AUt>2500){if(Math.abs(c-AUp)<.01){wzAuto();$('gT').hidden=false}AUt=Date.now();AUp=c}}}
 // ---- live update progress
 try{U=JSON.parse(sessionStorage.x70up||'null')}catch(e){}if(U&&Date.now()-U.t0>600000)U=null;
-function upGo(){var f=function(){U={from:S.fw||0,target:S.lat||0,jon:!!S.jon,t0:Date.now(),step:1,end:''};upDraw(S);q('/fwgo')};
-if(S.lat>0&&S.fw>=S.lat&&(!S.jon||S.jfw>=S.lat))ask('Already on the newest build','Both the head and the joystick box are up to date. Install it again anyway?','Install again',f);else f()}
+// Always asked first: an update stops the camera (no tracking, no joystick) while the head restarts and installs.
+function upGo(){var f=function(){U={from:S.fw||0,target:S.lat||0,jon:!!S.jon,t0:Date.now(),step:1,end:''};upDraw(S);q('/fwgo')},same=S.lat>0&&S.fw>=S.lat&&(!S.jon||S.jfw>=S.lat);
+ask(same?'Already on the newest build':S.obs?'OBS is connected. Update now?':'Update now?',(same?'The head and the joystick box are up to date. Installing again ':'Updating ')+'stops the camera for 1 to 2 minutes: no tracking and no joystick while the head restarts and installs. Then the joystick box updates. Not during a service.',same?'Install again':'Update now',f)}
 function upDraw(s){var n=Date.now();
 if(s&&!U.end){if(s.ust==1)U.step=Math.max(U.step,2);else if(s.ust==2){U.step=3;U.pct=s.upc}else if(s.ust==3)U.step=4;else if(s.ust==4){U.end='bad';U.msg='The download failed 5 times. The head is going back to the build it had.'}
 else if(s.fw>U.from||(U.step>=2&&U.target&&s.fw>=U.target)){U.step=5;U.end='ok';U.fw=s.fw}

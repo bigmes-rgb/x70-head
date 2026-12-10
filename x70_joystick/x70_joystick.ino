@@ -75,6 +75,7 @@ struct Btn { int pin; bool last; uint32_t lastEvt, lastEdge; };
 Btn b1 = {PIN_BTN1, false, 0, 0}, b2 = {PIN_BTN2, false, 0, 0};
 uint32_t evtId = 0;
 bool spanDirty = false; uint32_t spanDirtyMs = 0;
+uint32_t stickUsedMs = 0;                // last time the stick was pushed (0 = not since power-up)
 
 int readAvg(int pin) { long s = 0; for (int i = 0; i < 32; i++) s += analogRead(pin); return (int)(s / 32); }
 
@@ -269,7 +270,7 @@ void setup() {
     h += F("'><br><br>Wi-Fi password 2 (leave empty to keep)<br><input name=p2 type=password style='width:100%;font-size:16px'><br><br>"
            "Device password (leave empty to keep)<br><input name=d style='width:100%;font-size:16px'><br><br>"
            "<button style='font-size:16px;padding:10px 20px'>Save and restart</button></form>"
-           "<p><a href='/fwgo'>Update this box from GitHub</a> &middot; <a href='/update'>Upload a .bin by hand</a></p>");
+           "<p><a href='/fwgo' onclick=\"return confirm('Updating stops the stick for about a minute while the box downloads and restarts. Not during a service.')\">Update this box from GitHub</a> &middot; <a href='/update'>Upload a .bin by hand</a></p>");
     web.send(200, "text/html", h);
   });
   web.on("/dir", []() {
@@ -298,6 +299,7 @@ void setup() {
 void selfUpdate() {                            // downloads and installs the newest joystick firmware, then restarts
   otaKeep("an update starts");                 // never once the new build is written: that would keep it untried
   WiFiClientSecure c; c.setInsecure();
+  c.setHandshakeTimeout(15);                   // seconds; a stalled secure connection otherwise holds the box for 2 minutes
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   httpUpdate.rebootOnUpdate(true);
   sendToHead("J,0.000,0.000");
@@ -322,7 +324,11 @@ void loop() {
     // once that head is known: any other device on the church network is ignored.
     const bool fromHead = !headKnown() || cmdUdp.remoteIP() == headIP;
     if (!fromHead && b[0] != 'A') { /* not our head: ignore */ }
-    else if (b[0] == 'U' && b[1] == 0) updateRequested = true;
+    else if (b[0] == 'U' && b[1] == 0) {                                        // the head says: update yourself
+      // Not while the stick is in use: it does nothing for the minute an update takes. The head asks again later.
+      if (stickUsedMs != 0 && now - stickUsedMs < 10000) Serial.println(F("Update asked for while the stick is in use: not now"));
+      else updateRequested = true;
+    }
     else if (b[0] == 'W' && b[1] == '\t' && wifiRestartAt == 0) {             // the head passes on its Wi-Fi details and device password
       String f[5]; int k = 0; for (char *q = b + 2; *q && k < 5; q++) { if (*q == '\t') k++; else f[k] += *q; }
       if (k == 4 && f[0].length()) {
@@ -378,6 +384,7 @@ void loop() {
       if (!moving) zerosLeft--;
     }
     wasMoving = moving; stickBusy = moving || zerosLeft > 0;
+    if (moving) stickUsedMs = now;
     if (now - lastPrint > 500) { lastPrint = now; Serial.printf("x %+.2f  y %+.2f  %s  %s\n", x, y, wifi ? "wifi ok" : "NO WIFI",
                                                                   (headAckMs && now - headAckMs < 6000) ? "head ok" : "HEAD NOT ANSWERING"); }
   }
