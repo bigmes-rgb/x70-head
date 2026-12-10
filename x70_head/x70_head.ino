@@ -1140,6 +1140,18 @@ void loop() {
   if (now - lastDrvCheck > 1000UL && !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0) {
     lastDrvCheck = now; driverWatch();
   }
+  // While the head moves: a driver that restarted (a 12 V dip sets its reset flag) has fallen back to the coarse steps
+  // set by its address pins, so each step turns the motor 4 to 16 times as far, past the limits. Checked 5 times a
+  // second (the step pulses come from hardware; only this side uses the driver line). That axis stops and is set up again.
+  static uint32_t lastRunDrvCheck = 0;
+  if (now - lastRunDrvCheck > 200UL && headMoving()) {
+    lastRunDrvCheck = now;
+    for (Axis *x : AX) {
+      if (!x->found || x->drv->version() != 0x21 || !(x->drv->GSTAT() & 1)) continue;
+      { Lock l; if (x->st) x->st->forceStop(); x->v = x->a = 0; x->going = false; x->webCmd = x->viscaCmd = 0; configure(*x->drv); }
+      ev("%s driver restarted while moving (12 V dip?): stopped and set up again", x->name);
+    }
+  }
   // Quiet = not in use: OBS not connected (it may be streaming), nothing moving or asked for, and for 5 minutes (or
   // since power-up) no stick or tracking move, no movement and no speed command from any camera control.
   bool still = !headMoving() && pan.viscaCmd == 0 && tilt.viscaCmd == 0 && pan.webCmd == 0 && tilt.webCmd == 0;
