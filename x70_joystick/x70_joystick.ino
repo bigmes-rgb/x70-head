@@ -69,8 +69,9 @@ WebServer web(80);
 HTTPUpdateServer webUpdater;
 Preferences prefs;
 
-struct AxisIn { int pin; int centre; int lo; int hi; const char *key; };   // lo / hi = learned travel each side of centre
-AxisIn A = {PIN_A, 2048, MIN_SPAN, MIN_SPAN, "a"}, B = {PIN_B, 2048, MIN_SPAN, MIN_SPAN, "b"};
+// lo / hi = learned travel each side of centre; bad = the sensor reads at a limit (a loose wire), okSince = back in range
+struct AxisIn { int pin; int centre; int lo; int hi; const char *key; const char *name; bool bad; uint32_t okSince; };
+AxisIn A = {PIN_A, 2048, MIN_SPAN, MIN_SPAN, "a", "top", false, 0}, B = {PIN_B, 2048, MIN_SPAN, MIN_SPAN, "b", "side", false, 0};
 struct Btn { int pin; bool last; uint32_t lastEvt, lastEdge; };
 Btn b1 = {PIN_BTN1, false, 0, 0}, b2 = {PIN_BTN2, false, 0, 0};
 uint32_t evtId = 0;
@@ -82,9 +83,28 @@ int readAvg(int pin) { long s = 0; for (int i = 0; i < 32; i++) s += analogRead(
 void loadSpan(AxisIn &x) { String k = x.key; x.lo = prefs.getInt((k + "lo").c_str(), MIN_SPAN); x.hi = prefs.getInt((k + "hi").c_str(), MIN_SPAN); }
 void saveSpan(const AxisIn &x) { String k = x.key; prefs.putInt((k + "lo").c_str(), x.lo); prefs.putInt((k + "hi").c_str(), x.hi); }
 
+// A sensor reading at the very end of the scale (0 V or 3.3 V) is a broken 3V3 or GND wire, not the stick: it would
+// otherwise drive the camera at full speed and teach the box a wrong range. That sensor then counts as centred and
+// teaches nothing until it has read in range, at rest, for half a second. The other sensor keeps working.
+const int RAIL_LO = 20, RAIL_HI = 4075;      // ADC counts, average of 32 readings
+uint8_t sensorFaults() { return (A.bad ? 1 : 0) | (B.bad ? 2 : 0); }   // as sent to the head: 1 top, 2 side
+
 // Stick position from -1 to 1. Learns the furthest it has ever been pushed each way.
 float readAxis(AxisIn &x) {
-  int d = readAvg(x.pin) - x.centre;
+  const int raw = readAvg(x.pin), d = raw - x.centre;
+  const uint32_t now = millis();
+  if (raw < RAIL_LO || raw > RAIL_HI) {
+    if (!x.bad) { x.bad = true; Serial.printf("The %s sensor reads %d, at the end of the scale: a loose wire? Ignored for now.\n", x.name, raw); }
+    x.okSince = 0;
+    return 0;
+  }
+  if (x.bad) {
+    const float v = d >= 0 ? (float)d / (x.hi * 0.97f) : (float)d / (x.lo * 0.97f);
+    if (fabsf(v) > 0.045f) { x.okSince = 0; return 0; }          // back in range, but only trusted from rest
+    if (x.okSince == 0) x.okSince = now | 1;
+    if ((int32_t)(now - x.okSince) < 500) return 0;
+    x.bad = false; Serial.printf("The %s sensor reads normally again\n", x.name);
+  }
   if (d > x.hi)  { x.hi = d;  spanDirty = true; spanDirtyMs = millis(); }
   if (-d > x.lo) { x.lo = -d; spanDirty = true; spanDirtyMs = millis(); }
   float v = d >= 0 ? (float)d / (x.hi * 0.97f) : (float)d / (x.lo * 0.97f);     // full output just before the mechanical end
@@ -254,6 +274,7 @@ void setup() {
     h += FW_BUILD; h += apMode ? F(" &middot; not on a Wi-Fi yet") : F(" &middot; connected");
     h += (headAckMs && millis() - headAckMs < 6000) ? F(" &middot; head answering") : F(" &middot; head NOT answering");
     if (fwMsg.length()) { h += "<br>"; h += fwMsg; }
+    for (AxisIn *x : {&A, &B}) if (x->bad) { h += F("<br><b>The "); h += x->name; h += F(" stick sensor reads at the end of its scale, as a loose wire would. That part of the stick is ignored until it reads normally: check its three wires.</b>"); }
     h += F("</p><p><b>Stick directions</b> (tap to change, works straight away)<br>"
            "<a href='/dir?k=swap'>Swap left/right with up/down</a><br><a href='/dir?k=flx'>Reverse left/right</a><br><a href='/dir?k=fly'>Reverse up/down</a>");
     h += F("</p><p><b>Face tracking button (CW/CCW)</b><br>Now: tracking ");
@@ -315,9 +336,14 @@ void loop() {
   web.handleClient();
   wifiRetry(now);
   bool wifi = !apMode && WiFi.status() == WL_CONNECTED;
-  digitalWrite(PIN_LED, wifi ? HIGH : (now / (apMode ? 120 : 300)) % 2);   // slow blink = looking for Wi-Fi, fast blink = setup mode
+  // slow blink = looking for Wi-Fi, fast blink = setup mode, flicker = a stick sensor reads at the end of its scale
+  digitalWrite(PIN_LED, wifi ? (sensorFaults() ? (now / 50) % 2 : HIGH) : (now / (apMode ? 120 : 300)) % 2);
   if (!apMode && !wifi && now - lastTry > 8000) { lastTry = now; WiFi.reconnect(); }
-  if (wifi && now - lastBeat > 2000) { lastBeat = now; char m[24]; snprintf(m, sizeof m, "H,%d,%d", FW_BUILD, trkWanted ? 1 : 0); sendToHead(m); }   // "I'm here, build N, tracking switch"
+  static uint8_t faultsSent = 0;
+  if (wifi && (now - lastBeat > 2000 || sensorFaults() != faultsSent)) {                  // "I'm here, build N, tracking switch, sensor faults"
+    lastBeat = now; faultsSent = sensorFaults();
+    char m[24]; snprintf(m, sizeof m, "H,%d,%d,%d", FW_BUILD, trkWanted ? 1 : 0, (int)faultsSent); sendToHead(m);
+  }
   if (cmdUdp.parsePacket() > 0) {
     char b[360]; int n = cmdUdp.read((uint8_t *)b, sizeof b - 1); b[n > 0 ? n : 0] = 0;
     // Orders that change the box (update, Wi-Fi details, stick directions) are taken only from the head it works with,

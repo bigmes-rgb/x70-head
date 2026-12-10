@@ -86,6 +86,7 @@ WiFiUDP    joyUdp;                 // joystick box, port 52380
 Preferences prefs;
 String wifiSsid, wifiPass, wifiSsid2, wifiPass2, devPass;      // stored in the device (Wi-Fi page)
 int  latestBuild = -1, joyBuild = -1;    // newest build on GitHub; build the joystick box reports
+int  joyFault = 0;                       // the box's stick sensors reading at the end of their scale: 1 top, 2 side
 uint32_t joySeenMs = 0;
 IPAddress joyIP;                         // where the joystick box was last heard from
 bool updateRequested = false;
@@ -767,6 +768,12 @@ void joyBoxPoll() {
       joyBuild = k; joySeenMs = millis();
       int sw = -1; static int lastSw = -1;
       if (sscanf(b, "H,%*d,%d", &sw) == 1 && sw != lastSw) { lastSw = sw; setTracking(sw != 0, "the joystick box"); }   // follow the switch when it changes (also after a restart)
+      int ft = 0; sscanf(b, "H,%*d,%*d,%d", &ft);                                   // older boxes do not say
+      if (ft != joyFault) {
+        joyFault = ft;
+        if (ft) ev("joystick box: %s stick sensor reads at the end of its scale (loose wire?), ignored", ft == 3 ? "each" : ft == 1 ? "top" : "side");
+        else ev("joystick box: stick sensors read normally again");
+      }
       char a[16]; snprintf(a, sizeof a, "A,%d", FW_BUILD); sendText(joyIP, a, 52379);  // answer, so the box learns the head's address
     }
     else if (sscanf(b, "B,%ld,P,%d", &id, &k) == 2) { if (id != lastId) { lastId = id; recallPreset(k); } }
@@ -789,7 +796,7 @@ void sendStatus() {
   snprintf(b, sizeof b,
     "{\"on\":%d,\"trk\":%d,\"src\":%d,\"pd\":%.2f,\"td\":%.2f,\"pt\":%.3f,\"tt\":%.3f,\"gp\":%.2f,\"gt\":%.2f,\"pl\":%d,\"tl\":%d,\"dp\":%d,\"dt\":%d,"
     "\"max\":%d,\"ramp\":%.1f,\"tsc\":%.2f,\"tramp\":%.1f,\"rssi\":%d,\"ps\":[%d,%d,%d,%d,%d,%d],\"fw\":%d,\"auto\":%d,\"lat\":%d,\"jfw\":%d,\"jon\":%d,\"ip\":\"%s\",\"jip\":\"%s\",\"ust\":%d,\"upc\":%d,\"utry\":%d,\"chk\":%d,\"obs\":%d,\"jsc\":%.2f,\"heap\":%d,\"blk\":%d,\"msg\":\"%s\",\"sd\":%d,\"inv\":[%d,%d],\"lm\":[%d,%d,%d,%d],\"lv\":[%.3f,%.3f,%.3f,%.3f],"
-    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d}",
+    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d,\"jft\":%d}",
     motorsOn, trackingOn, src, stepsToDeg(pan, pp), stepsToDeg(tilt, tp), pp / STEPS_PER_TURN, tp / STEPS_PER_TURN, pan.gear, tilt.gear,
     limited(pan), limited(tilt), pan.found, tilt.found, (int)maxRpm, ramp, trackScale, trackRamp, (int)WiFi.RSSI(),
     presetSet[0], presetSet[1], presetSet[2], presetSet[3], presetSet[4], presetSet[5],
@@ -812,7 +819,8 @@ void sendStatus() {
     (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned)trkStat[2], (unsigned)trkStat[3], (unsigned)trkStat[4],
     (unsigned)trkStat[5], (unsigned)trkStat[6], (unsigned)trkStat[7], (unsigned)trkStat[8], (unsigned)trkStat[9],
     trkStatMs ? (long)(now - trkStatMs) : -1L,
-    (int)(stopHeld && !trackingOn));                                       // stopped by STOP: tracking stays blocked
+    (int)(stopHeld && !trackingOn),                                        // stopped by STOP: tracking stays blocked
+    (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyFault : 0);
   web.send(200, "application/json", b);
 }
 

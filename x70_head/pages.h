@@ -243,13 +243,14 @@ if($('cks').dataset.h!=h){$('cks').innerHTML=h;$('cks').dataset.h=h}$('ring').st
 $('sut').textContent=n==6?'Setup complete':n?'Setup: '+(6-n)+' step'+(n==5?'':'s')+' left':'Let’s set up the head';$('sus').textContent=n==6?'Tap any line to redo it.':'About five minutes. The head stays slow and safe until its limits are set.';
 $('sug').textContent=n==6?'Run the guided setup again':n?'Continue':'Start guided setup';$('sug').onclick=function(){var k=0;for(var i=0;i<6;i++)if(!st[i][2]){k=i;break}wzOpen(n==6?0:k)};$('nd').hidden=n==6;return n}
 // ---- health check
+function jftWords(f){return 'The '+(f==3?'top and side sensors read':f==1?'top sensor reads':'side sensor reads')+' at the end of the scale, as a loose wire would. That part of the stick is ignored until it reads normally: check the wires inside the box.'}
 function health(s){var h=[],g=s.rssi>=-60?'strong':s.rssi>=-70?'good':s.rssi>=-80?'weak':'very weak';
 h.push(s.dp&&s.dt?['ok','Motor drivers answering']:['bd',(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver not answering','Check the driver board is seated and powered.']);
 h.push(s.on?['ok','Motors powered and holding']:['wn','Motors are switched off','Turn them on at the bottom of this page.']);
 h.push(s.pl&&s.tl?['ok','Travel limits set']:['wn','Travel limits not set','The head is held to a slow, safe speed. Setup tab.']);
 h.push(s.gp>0&&s.gt>0?['ok','Gears known']:['wn','Gears not known','Tracking and presets cannot use real angles. Setup tab.']);
 h.push(s.rssi>=-70?['ok','Wi-Fi signal '+g]:['wn','Wi-Fi signal '+g,'Move the access point closer or use the second saved network.']);
-h.push(s.jon?['ok','Joystick box connected (build '+s.jfw+')']:['wn','Joystick box not seen','Fine if you are not using it.']);
+h.push(s.jon?(s.jft?['bd','Joystick box: a stick sensor is faulty',jftWords(s.jft)]:['ok','Joystick box connected (build '+s.jfw+')']):['wn','Joystick box not seen','Fine if you are not using it.']);
 h.push(s.obs?['ok','OBS connected']:['wn','OBS is not connected','Open OBS and check the Face Tracker connection.']);
 h.push(s.blk>=30?['ok','Memory healthy ('+s.heap+' KB free)']:['wn','Memory is low ('+s.heap+' KB free, largest piece '+s.blk+' KB)','Restart the head before a service.']);
 h.push(s.lat>s.fw&&s.fw>0?['wn','Update available: build '+s.lat,'Software, below.']:['ok',s.lat<0?'Running build '+s.fw+' (newest not checked yet)':'Software up to date (build '+s.fw+')']);return h}
@@ -300,6 +301,7 @@ $('sub').innerHTML=(T?'<span class="why">'+esc(T.d)+'</span>':'')+'<span class="
 $('tb').hidden=!(T&&T.pr>=0);if(T&&T.pr>=0)$('tb').firstChild.style.width=T.pr+'%';
 $('cO').className='pi '+(s.obs?'ok':'');$('cJ').className='pi '+(s.jon?'ok':'');$('cW').className='pi '+(s.rssi>=-70?'ok':'wn');
 var a='';if(s.dpw)a+='<button class="a r" onclick="go(\'system\')"><span>The device password is still the default, which is published on the internet. Change it under System, Wi-Fi.</span><em>Change</em></button>';if(!s.dp||!s.dt)a+='<button class="a r" onclick="go(\'system\')"><span>'+(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver'+(s.dp||s.dt?' is':'s are')+' not answering.</span><em>Details</em></button>';
+if(s.jft)a+='<button class="a r" onclick="go(\'system\')"><span>Joystick box stick fault. '+jftWords(s.jft)+'</span><em>Details</em></button>';
 if(s.lat>s.fw&&s.fw>0)a+='<button class="a" onclick="go(\'system\')"><span>Build '+s.lat+' is ready to install.</span><em>Update</em></button>';
 if($('al').dataset.h!=a){$('al').innerHTML=a;$('al').dataset.h=a}
 mapDraw(s);
