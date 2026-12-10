@@ -42,6 +42,8 @@ const char *DEFAULT_PASS = "x70head123";   // device password until you change i
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 
 const int PIN_A = 34;        // blue  (top sensor)
 const int PIN_B = 35;        // green (side sensor)
@@ -67,21 +69,49 @@ WebServer web(80);
 HTTPUpdateServer webUpdater;
 Preferences prefs;
 
-struct AxisIn { int pin; int centre; int lo; int hi; const char *key; };   // lo / hi = learned travel each side of centre
-AxisIn A = {PIN_A, 2048, MIN_SPAN, MIN_SPAN, "a"}, B = {PIN_B, 2048, MIN_SPAN, MIN_SPAN, "b"};
+// lo / hi = learned travel each side of centre; bad = the sensor reads at a limit (a loose wire), okSince = back in range
+struct AxisIn { int pin; int centre; int lo; int hi; const char *key; const char *name; bool bad; uint32_t okSince; };
+AxisIn A = {PIN_A, 2048, MIN_SPAN, MIN_SPAN, "a", "top", false, 0}, B = {PIN_B, 2048, MIN_SPAN, MIN_SPAN, "b", "side", false, 0};
 struct Btn { int pin; bool last; uint32_t lastEvt, lastEdge; };
 Btn b1 = {PIN_BTN1, false, 0, 0}, b2 = {PIN_BTN2, false, 0, 0};
 uint32_t evtId = 0;
 bool spanDirty = false; uint32_t spanDirtyMs = 0;
+uint32_t stickUsedMs = 0;                // last time the stick was pushed (0 = not since power-up)
 
 int readAvg(int pin) { long s = 0; for (int i = 0; i < 32; i++) s += analogRead(pin); return (int)(s / 32); }
 
 void loadSpan(AxisIn &x) { String k = x.key; x.lo = prefs.getInt((k + "lo").c_str(), MIN_SPAN); x.hi = prefs.getInt((k + "hi").c_str(), MIN_SPAN); }
 void saveSpan(const AxisIn &x) { String k = x.key; prefs.putInt((k + "lo").c_str(), x.lo); prefs.putInt((k + "hi").c_str(), x.hi); }
 
+// A sensor reading at the very end of the scale (0 V or 3.3 V) is a broken 3V3 or GND wire, not the stick: it would
+// otherwise drive the camera at full speed and teach the box a wrong range. That sensor then counts as centred and
+// teaches nothing until it has read in range, at rest, for half a second. The other sensor keeps working.
+// Some sticks do reach the end of the scale when pushed fully (the ESP32 reads anything above about 3.1 V as 4095 and
+// anything below about 0.1 V as 0). So on a side where the box has already seen this stick come within RAIL_NEAR
+// counts of the end, a reading at the end is a full push, as it always was; elsewhere it is a fault.
+const int RAIL_LO = 20, RAIL_HI = 4075;      // ADC counts, average of 32 readings
+const int RAIL_NEAR = 300;
+uint8_t sensorFaults() { return (A.bad ? 1 : 0) | (B.bad ? 2 : 0); }   // as sent to the head: 1 top, 2 side
+bool stickReaches(const AxisIn &x, int raw) {
+  return raw > RAIL_HI ? x.centre + x.hi >= RAIL_HI - RAIL_NEAR : x.centre - x.lo <= RAIL_LO + RAIL_NEAR;
+}
+
 // Stick position from -1 to 1. Learns the furthest it has ever been pushed each way.
 float readAxis(AxisIn &x) {
-  int d = readAvg(x.pin) - x.centre;
+  const int raw = readAvg(x.pin), d = raw - x.centre;
+  const uint32_t now = millis();
+  if ((raw < RAIL_LO || raw > RAIL_HI) && (x.bad || !stickReaches(x, raw))) {
+    if (!x.bad) { x.bad = true; Serial.printf("The %s sensor reads %d, at the end of the scale: a loose wire? Ignored for now.\n", x.name, raw); }
+    x.okSince = 0;
+    return 0;
+  }
+  if (x.bad) {
+    const float v = d >= 0 ? (float)d / (x.hi * 0.97f) : (float)d / (x.lo * 0.97f);
+    if (fabsf(v) > 0.045f) { x.okSince = 0; return 0; }          // back in range, but only trusted from rest
+    if (x.okSince == 0) x.okSince = now | 1;
+    if ((int32_t)(now - x.okSince) < 500) return 0;
+    x.bad = false; Serial.printf("The %s sensor reads normally again\n", x.name);
+  }
   if (d > x.hi)  { x.hi = d;  spanDirty = true; spanDirtyMs = millis(); }
   if (-d > x.lo) { x.lo = -d; spanDirty = true; spanDirtyMs = millis(); }
   float v = d >= 0 ? (float)d / (x.hi * 0.97f) : (float)d / (x.lo * 0.97f);     // full output just before the mechanical end
@@ -151,6 +181,53 @@ bool joinSavedWifi() {                         // two remembered networks: joins
   }
   return false;
 }
+// No Wi-Fi at power-up (a router switched on with the box can take a minute or two longer to start): the box keeps
+// its own network X70-Joystick up and tries the saved networks again every 25 s, each try up to 15 s, taking turns
+// when there are two. Never while a phone is on X70-Joystick: a try makes the radio hop channels, which would cut it
+// off. Once joined, X70-Joystick is switched off and the box runs as if it had joined at power-up. Never waits.
+const uint32_t WIFI_RETRY_MS = 25000, WIFI_TRY_MS = 15000;
+void wifiRetry(uint32_t now) {
+  static uint32_t tryStart = now; static int turn = 0;
+  const wifi_mode_t m = WiFi.getMode();
+  if (!apMode || (m != WIFI_AP && m != WIFI_AP_STA) || (!wifiSsid.length() && !wifiSsid2.length())) return;
+  if (m == WIFI_AP_STA) {                                                  // a try is running
+    if (WiFi.status() == WL_CONNECTED) {
+      WiFi.mode(WIFI_STA); apMode = false;
+      Serial.printf("Wi-Fi joined %lu s after power-up. Box page: http://%s  (or http://x70joystick.local)\n", (unsigned long)(now / 1000), WiFi.localIP().toString().c_str());
+    } else if (WiFi.softAPgetStationNum() > 0 || now - tryStart > WIFI_TRY_MS) { WiFi.disconnect(); WiFi.mode(WIFI_AP); }
+    return;
+  }
+  if (WiFi.softAPgetStationNum() > 0 || now - tryStart < WIFI_RETRY_MS) return;
+  const bool second = !wifiSsid.length() || (wifiSsid2.length() && (turn++ & 1));
+  tryStart = now;
+  Serial.printf("Trying Wi-Fi \"%s\" again\n", second ? wifiSsid2.c_str() : wifiSsid.c_str());
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(second ? wifiSsid2.c_str() : wifiSsid.c_str(), second ? wifiPass2.c_str() : wifiPass.c_str());
+}
+
+// A new build is kept only once it runs: after an update it is on trial, and if it crashes, hangs or loses power before
+// it is kept, the next start-up goes back to the build before it by itself. Kept after a minute of normal running with
+// a Wi-Fi up (the church's or its own), and always just before a restart or another update (either would undo it).
+bool otaTrial = false;
+extern "C" bool verifyRollbackLater() { return true; }   // the start-up code leaves the keeping to otaKeep()
+void otaKeep(const char *why) {
+  if (!otaTrial) return;
+  otaTrial = false;
+  esp_err_t e = esp_ota_mark_app_valid_cancel_rollback();
+  Serial.printf("Build %d kept: %s%s\n", FW_BUILD, why, e == ESP_OK ? "" : " (could not record it)");
+}
+void otaStart() {                              // on trial now? Or was a new build just undone (said once, on the box page)?
+  const esp_partition_t *run = esp_ota_get_running_partition(), *bad = esp_ota_get_last_invalid_partition();
+  esp_ota_img_states_t st; esp_app_desc_t d;
+  otaTrial = run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+  if (otaTrial) { Serial.printf("New build %d on trial: kept after a minute of normal running\n", FW_BUILD); return; }
+  if (!bad || esp_ota_get_partition_description(bad, &d) != ESP_OK) return;
+  char id[17]; for (int i = 0; i < 8; i++) snprintf(id + 2 * i, 3, "%02x", d.app_elf_sha256[i]);
+  if (prefs.getString("otabad", "") == id) return;
+  prefs.putString("otabad", id);
+  fwMsg = String("The new build stopped in its first minute (a crash, or the power went off), so the box went back to build ") + FW_BUILD + ".";
+  Serial.println(fwMsg);
+}
 
 void setup() {
   Serial.begin(115200);
@@ -159,6 +236,7 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_A, ADC_11db); analogSetPinAttenuation(PIN_B, ADC_11db);
   prefs.begin("x70joy", false);
+  otaStart();
   loadSpan(A); loadSpan(B);
   delay(800);
   long ca = 0, cb = 0; for (int i = 0; i < 20; i++) { ca += readAvg(PIN_A); cb += readAvg(PIN_B); delay(20); }
@@ -194,6 +272,8 @@ void setup() {
   } else Serial.printf("Connected. Box page: http://%s  (or http://x70joystick.local)\n", WiFi.localIP().toString().c_str());
   ArduinoOTA.setHostname("x70joystick");
   ArduinoOTA.setPassword(devPass.c_str());
+  ArduinoOTA.onStart([]() { otaKeep("an update starts"); });
+  Update.onProgress([](size_t done, size_t) { if (done == 0) otaKeep("an update starts"); });   // a .bin uploaded on /update
   ArduinoOTA.begin();
   cmdUdp.begin(52379);
   web.on("/", []() {
@@ -201,6 +281,7 @@ void setup() {
     h += FW_BUILD; h += apMode ? F(" &middot; not on a Wi-Fi yet") : F(" &middot; connected");
     h += (headAckMs && millis() - headAckMs < 6000) ? F(" &middot; head answering") : F(" &middot; head NOT answering");
     if (fwMsg.length()) { h += "<br>"; h += fwMsg; }
+    for (AxisIn *x : {&A, &B}) if (x->bad) { h += F("<br><b>The "); h += x->name; h += F(" stick sensor reads at the end of its scale, as a loose wire would. That part of the stick is ignored until it reads normally: check its three wires.</b>"); }
     h += F("</p><p><b>Stick directions</b> (tap to change, works straight away)<br>"
            "<a href='/dir?k=swap'>Swap left/right with up/down</a><br><a href='/dir?k=flx'>Reverse left/right</a><br><a href='/dir?k=fly'>Reverse up/down</a>");
     h += F("</p><p><b>Face tracking button (CW/CCW)</b><br>Now: tracking ");
@@ -217,7 +298,7 @@ void setup() {
     h += F("'><br><br>Wi-Fi password 2 (leave empty to keep)<br><input name=p2 type=password style='width:100%;font-size:16px'><br><br>"
            "Device password (leave empty to keep)<br><input name=d style='width:100%;font-size:16px'><br><br>"
            "<button style='font-size:16px;padding:10px 20px'>Save and restart</button></form>"
-           "<p><a href='/fwgo'>Update this box from GitHub</a> &middot; <a href='/update'>Upload a .bin by hand</a></p>");
+           "<p><a href='/fwgo' onclick=\"return confirm('Updating stops the stick for about a minute while the box downloads and restarts. Not during a service.')\">Update this box from GitHub</a> &middot; <a href='/update'>Upload a .bin by hand</a></p>");
     web.send(200, "text/html", h);
   });
   web.on("/dir", []() {
@@ -236,7 +317,7 @@ void setup() {
     if (web.hasArg("s2")) { prefs.putString("ssid2", s2); if (p2.length() || s2 != wifiSsid2) prefs.putString("wpass2", p2); }   // empty name = forget network 2
     if (d.length() >= 8) prefs.putString("dpass", d);
     web.send(200, "text/html", waitPage("Saved. The joystick box is restarting", "Still not back? If you moved it to a different Wi-Fi, put this phone or PC on that Wi-Fi and open x70joystick.local. If the name or password was wrong, join the Wi-Fi called X70-Joystick and open 192.168.4.1 to correct it.", "/", 45));
-    delay(800); ESP.restart();
+    delay(800); otaKeep("restart for new Wi-Fi details"); ESP.restart();
   });
   web.on("/fwgo", []() { updateRequested = true; web.send(200, "text/html", waitPage("Updating the joystick box", "This is taking longer than normal. Leave it powered, then open x70joystick.local again.", "/", 150)); });
   webUpdater.setup(&web, "/update", "admin", devPass.c_str());
@@ -244,7 +325,9 @@ void setup() {
 }
 
 void selfUpdate() {                            // downloads and installs the newest joystick firmware, then restarts
+  otaKeep("an update starts");                 // never once the new build is written: that would keep it untried
   WiFiClientSecure c; c.setInsecure();
+  c.setHandshakeTimeout(15);                   // seconds; a stalled secure connection otherwise holds the box for 2 minutes
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   httpUpdate.rebootOnUpdate(true);
   sendToHead("J,0.000,0.000");
@@ -258,17 +341,27 @@ void loop() {
   uint32_t now = millis();
   ArduinoOTA.handle();
   web.handleClient();
+  wifiRetry(now);
   bool wifi = !apMode && WiFi.status() == WL_CONNECTED;
-  digitalWrite(PIN_LED, wifi ? HIGH : (now / (apMode ? 120 : 300)) % 2);   // slow blink = looking for Wi-Fi, fast blink = setup mode
+  // slow blink = looking for Wi-Fi, fast blink = setup mode, flicker = a stick sensor reads at the end of its scale
+  digitalWrite(PIN_LED, wifi ? (sensorFaults() ? (now / 50) % 2 : HIGH) : (now / (apMode ? 120 : 300)) % 2);
   if (!apMode && !wifi && now - lastTry > 8000) { lastTry = now; WiFi.reconnect(); }
-  if (wifi && now - lastBeat > 2000) { lastBeat = now; char m[24]; snprintf(m, sizeof m, "H,%d,%d", FW_BUILD, trkWanted ? 1 : 0); sendToHead(m); }   // "I'm here, build N, tracking switch"
+  static uint8_t faultsSent = 0;
+  if (wifi && (now - lastBeat > 2000 || sensorFaults() != faultsSent)) {                  // "I'm here, build N, tracking switch, sensor faults"
+    lastBeat = now; faultsSent = sensorFaults();
+    char m[24]; snprintf(m, sizeof m, "H,%d,%d,%d", FW_BUILD, trkWanted ? 1 : 0, (int)faultsSent); sendToHead(m);
+  }
   if (cmdUdp.parsePacket() > 0) {
     char b[360]; int n = cmdUdp.read((uint8_t *)b, sizeof b - 1); b[n > 0 ? n : 0] = 0;
     // Orders that change the box (update, Wi-Fi details, stick directions) are taken only from the head it works with,
     // once that head is known: any other device on the church network is ignored.
     const bool fromHead = !headKnown() || cmdUdp.remoteIP() == headIP;
     if (!fromHead && b[0] != 'A') { /* not our head: ignore */ }
-    else if (b[0] == 'U' && b[1] == 0) updateRequested = true;
+    else if (b[0] == 'U' && b[1] == 0) {                                        // the head says: update yourself
+      // Not while the stick is in use: it does nothing for the minute an update takes. The head asks again later.
+      if (stickUsedMs != 0 && now - stickUsedMs < 10000) Serial.println(F("Update asked for while the stick is in use: not now"));
+      else updateRequested = true;
+    }
     else if (b[0] == 'W' && b[1] == '\t' && wifiRestartAt == 0) {             // the head passes on its Wi-Fi details and device password
       String f[5]; int k = 0; for (char *q = b + 2; *q && k < 5; q++) { if (*q == '\t') k++; else f[k] += *q; }
       if (k == 4 && f[0].length()) {
@@ -289,7 +382,8 @@ void loop() {
     IPAddress ip = MDNS.queryHost("x70head", 1500);
     if (ip[0] != 0) { headIP = ip; Serial.printf("Found the head by name at %s\n", ip.toString().c_str()); }
   }
-  if (wifiRestartAt != 0 && (int32_t)(now - wifiRestartAt) >= 0) ESP.restart();
+  if (wifiRestartAt != 0 && (int32_t)(now - wifiRestartAt) >= 0) { otaKeep("restart for new Wi-Fi details"); ESP.restart(); }
+  if (otaTrial && now > 60000UL && (wifi || apMode)) otaKeep("ran normally for a minute");
   if (updateRequested && wifi) { updateRequested = false; selfUpdate(); }
 
   if (now - lastSend >= 25) {                                     // 40 times a second, for a quick response
@@ -323,6 +417,7 @@ void loop() {
       if (!moving) zerosLeft--;
     }
     wasMoving = moving; stickBusy = moving || zerosLeft > 0;
+    if (moving) stickUsedMs = now;
     if (now - lastPrint > 500) { lastPrint = now; Serial.printf("x %+.2f  y %+.2f  %s  %s\n", x, y, wifi ? "wifi ok" : "NO WIFI",
                                                                   (headAckMs && now - headAckMs < 6000) ? "head ok" : "HEAD NOT ANSWERING"); }
   }

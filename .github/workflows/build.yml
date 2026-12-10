@@ -22,12 +22,15 @@ jobs:
           path: |
             ~/.arduino15
             ~/Arduino/libraries
-          key: arduino-esp32-v1
+          key: arduino-esp32-3.3.12-tmc-0.7.3-fas-2.0.1
+      # Exact versions: every build is made with the same tools as the one tested on the bench (build 48 was built
+      # with these). A newer core or stepper library changes how the head moves and joins Wi-Fi; move the versions
+      # here (and in the other workflow) on purpose, after a bench test.
       - name: Install ESP32 core and libraries
         run: |
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32
-          arduino-cli lib install TMCStepper FastAccelStepper
+          arduino-cli core install esp32:esp32@3.3.12
+          arduino-cli lib install TMCStepper@0.7.3 FastAccelStepper@2.0.1
           arduino-cli core list
           arduino-cli lib list
       - name: Stamp build number
