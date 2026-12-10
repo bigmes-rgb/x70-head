@@ -61,6 +61,7 @@ background:radial-gradient(circle,#232a35 0,#161a21 68%,#11141a 100%);border:1px
 .sg{display:grid;grid-template-columns:repeat(3,1fr);background:var(--bg);border:1px solid var(--ln);border-radius:12px;padding:3px}
 .sg button{border:0;background:none;padding:9px 4px;border-radius:9px;color:var(--dm);font-size:13px}.sg button.on{background:var(--s2);color:var(--tx);box-shadow:0 0 0 1px var(--ln)}
 /* presets */
+.mvn{margin:12px 0 0;color:var(--dm);font-size:12px;line-height:1.45}.mvn::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ac);margin:0 7px 1px 0;opacity:.8}.mvn a{color:var(--tx)}
 #pr{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 .p{position:relative;text-align:left;padding:10px 10px 12px;min-height:64px;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden}
 .p u{text-decoration:none;font-size:11px;color:var(--dm)}.p s{text-decoration:none;font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -137,7 +138,7 @@ nav a svg{display:block;margin:0 auto 2px;width:22px;height:22px;fill:none;strok
 <div id="pad" class="pad"><div class="kn"></div></div><div class="tr"></div>
 <div class="sg" id="feel"><button data-v="0.2">Precise</button><button data-v="0.5">Normal</button><button data-v="1">Fast</button></div></div>
 
-<div class="c"><div class="ch"><span class="lb">Presets</span><small>tap to go · ⋯ to edit</small></div><div id="pr"></div></div>
+<div class="c"><div class="ch"><span class="lb">Presets</span><small>tap to go · ⋯ to edit</small></div><div id="pr"></div><p class="mvn" id="mvn" hidden>The motors were off for a while. If the camera moved, presets and limits are off by as much. <a href="#" onclick="q('/set?mvok=1');return false">It did not move</a></p></div>
 
 <div class="c"><button class="sw" id="trk" role="switch"><span><b>Follow the presenter</b><small id="trs"></small></span><span class="tg"></span></button>
 <button class="lk" onclick="location.href='/tune'">Tracking settings</button></div>
@@ -255,6 +256,7 @@ function jftWords(f){return 'The '+(f==3?'top and side sensors read':f==1?'top s
 function health(s){var h=[],g=s.rssi>=-60?'strong':s.rssi>=-70?'good':s.rssi>=-80?'weak':'very weak';
 h.push(s.dp&&s.dt?['ok','Motor drivers answering']:['bd',(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver not answering','Check the driver board is seated and powered.']);
 h.push(s.on?['ok','Motors powered and holding']:['wn','Motors are switched off','Turn them on at the bottom of this page.']);
+if(s.mv)h.push(['wn','The motors were off for a while','If the camera was moved, presets and limits point elsewhere: set the limits again (Setup) or say it did not move under Presets.']);
 h.push(s.pl&&s.tl?['ok','Travel limits set']:['wn','Travel limits not set','The head is held to a slow, safe speed. Setup tab.']);
 h.push(s.gp>0&&s.gt>0?['ok','Gears known']:['wn','Gears not known','Tracking and presets cannot use real angles. Setup tab.']);
 h.push(s.rssi>=-70?['ok','Wi-Fi signal '+g]:['wn','Wi-Fi signal '+g,'Move the access point closer or use the second saved network.']);
@@ -327,7 +329,7 @@ var h=health(s),bad=h.filter(function(x){return x[0]!='ok'}).length,hh='';h.forE
 if($('hl').dataset.h!=hh){$('hl').innerHTML=hh;$('hl').dataset.h=hh}$('hls').textContent=bad?bad+' to look at':'all good';$('nh').hidden=!(s.lat>s.fw&&s.fw>0)&&s.dp&&s.dt;
 var up=s.up||0;$('fw').innerHTML='<dt>Head</dt><dd class="n">build '+s.fw+'</dd><dt>Joystick box</dt><dd class="n">'+(s.jon?'build '+s.jfw:'not seen')+'</dd><dt>Newest on GitHub</dt><dd class="n">'+(s.lat<0?'not checked yet':'build '+s.lat)+'</dd>'+(s.msg?'<dt>Note</dt><dd>'+esc(s.msg)+'</dd>':'');
 $('nw').innerHTML='<dt>Head address</dt><dd class="n">'+esc(s.ip)+'</dd><dt>Joystick box</dt><dd class="n">'+(s.jip?esc(s.jip):'not seen')+'</dd><dt>Wi-Fi signal</dt><dd>'+(s.rssi>=-60?'strong':s.rssi>=-70?'good':s.rssi>=-80?'weak':'very weak')+'</dd><dt>Running for</dt><dd class="n">'+Math.floor(up/3600)+' h '+Math.floor(up/60%60)+' min</dd>';
-$('ck').hidden=!s.chk;$('au').setAttribute('aria-checked',!!s.auto);$('mo').setAttribute('aria-checked',!!s.on);
+$('ck').hidden=!s.chk;$('au').setAttribute('aria-checked',!!s.auto);$('mo').setAttribute('aria-checked',!!s.on);$('mvn').hidden=!s.mv;
 if(!U&&s.ust>0)U={from:s.fw,target:0,jon:!!s.jon,t0:Date.now(),step:2,end:''};if(U)upDraw(s);if(W)wzLive();trace()}
 // ---- live trace under every stick: what you ask, what the head has, and what it does about it
 function trace(){var e=document.querySelectorAll('.tr'),s=S,t='',c='';if(!s.why){return}
@@ -437,7 +439,7 @@ $('evd').ontoggle=function(){if(this.open)evLoad()};$('dgd').ontoggle=function()
 $('stop').onclick=function(){if(AU)wzAuto();X=Y=0;var c=new AbortController(),t=setTimeout(function(){c.abort()},3000);
 fetch('/stop',{signal:c.signal}).then(function(r){return r.json()}).then(show).catch(function(){offline()}).then(function(){clearTimeout(t)})};
 $('trk').onclick=function(){q('/trk?on='+(S.trk?0:1))};$('au').onclick=function(){q('/set?auto=1')};
-$('mo').onclick=function(){if(S.on)ask('Switch the motors off?','The camera is no longer held and may sag forward. Hold it if it is front-heavy.','Switch off',function(){q('/en?on=0')});else q('/en?on=1')};
+$('mo').onclick=function(){if(S.on)ask('Switch the motors off?','The camera is no longer held and may sag forward. Hold it if it is front-heavy. If it moves, presets and limits will be off by as much.','Switch off',function(){q('/en?on=0')});else q('/en?on=1')};
 $('max').onchange=function(){q('/set?max='+this.value)};$('jsc').onchange=function(){q('/set?jsc='+this.value)};$('ramp').onchange=function(){q('/set?ramp='+this.value)};
 setInterval(function(){if(busy||hold)return;var mvg=act||X||Y;if(mvg||last){busy=true;last=mvg?1:0;var c=new AbortController(),t=setTimeout(function(){c.abort()},2500);var t0=Date.now();N.sent++;fetch('/j?x='+X.toFixed(3)+'&y='+Y.toFixed(3),{signal:c.signal}).then(function(r){return r.json()}).then(function(s){N.ok++;N.ms=Date.now()-t0;N.last=Date.now();show(s)}).catch(function(e){N.fail++;N.err=String(e&&e.name||e)}).then(function(){clearTimeout(t);busy=false;trace()})}
 else if(++idle>=(W?3:10)){idle=0;q('/s')}},100);
