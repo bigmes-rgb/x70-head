@@ -119,6 +119,7 @@ float maxRpm = 120;        // top motor speed (page slider)
 float ramp   = 1.0f;       // seconds for a speed change to ease in / out (page slider)
 bool  motorsOn = false;
 bool  trackingOn = true;   // false = ignore OBS / face tracking (joystick box button or the page)
+bool  stopHeld = false;    // tracking was blocked by STOP: it stays blocked until someone allows it again
 float trackScale = 0.2f;   // tracking speed scale: 1.0 = the speeds of a Sony PTZ camera, lower = finer and gentler (tune page)
 float trackRamp  = 0.5f;   // seconds for a tracking speed change to ease in / out (tune page)
 uint32_t viscaLastMs = 0;  // last pan/tilt command from OBS
@@ -747,7 +748,10 @@ void recallPreset(int n) {
   ev("preset %d asked for", n + 1);
   if (n >= 0 && n < NPRESET && presetSet[n]) { manualUntil = millis() + MANUAL_HOLD_MS; pan.viscaCmd = tilt.viscaCmd = 0; gotoPos(presetPos[n][0], presetPos[n][1]); }
 }
-void setTracking(bool on) { if (on != trackingOn) ev("tracking %s by the joystick box", on ? "ALLOWED" : "BLOCKED"); trackingOn = on; if (!on) pan.viscaCmd = tilt.viscaCmd = 0; }
+void setTracking(bool on, const char *by) {
+  if (on != trackingOn) ev("tracking %s by %s", on ? "ALLOWED" : "BLOCKED", by);
+  Lock l; trackingOn = on; if (on) stopHeld = false; else pan.viscaCmd = tilt.viscaCmd = 0;
+}
 // Joystick box packets (text, UDP 52380):  "J,x,y"  stick   |  "B,id,P,n"  recall preset n   |  "B,id,T"  tracking on/off
 void joyBoxPoll() {
   static long lastId = -1;
@@ -762,12 +766,12 @@ void joyBoxPoll() {
     else if (sscanf(b, "H,%d", &k) == 1) {                                           // joystick box heartbeat: build number, tracking switch
       joyBuild = k; joySeenMs = millis();
       int sw = -1; static int lastSw = -1;
-      if (sscanf(b, "H,%*d,%d", &sw) == 1 && sw != lastSw) { lastSw = sw; setTracking(sw != 0); }   // follow the switch when it changes (also after a restart)
+      if (sscanf(b, "H,%*d,%d", &sw) == 1 && sw != lastSw) { lastSw = sw; setTracking(sw != 0, "the joystick box"); }   // follow the switch when it changes (also after a restart)
       char a[16]; snprintf(a, sizeof a, "A,%d", FW_BUILD); sendText(joyIP, a, 52379);  // answer, so the box learns the head's address
     }
     else if (sscanf(b, "B,%ld,P,%d", &id, &k) == 2) { if (id != lastId) { lastId = id; recallPreset(k); } }
-    else if (sscanf(b, "B,%ld,T,%d", &id, &k) == 2) { if (id != lastId) { lastId = id; setTracking(k != 0); } }          // tracking switch position
-    else if (sscanf(b, "B,%ld,T", &id) == 1 && strchr(b, 'T')) { if (id != lastId) { lastId = id; setTracking(!trackingOn); } }   // older boxes: toggle
+    else if (sscanf(b, "B,%ld,T,%d", &id, &k) == 2) { if (id != lastId) { lastId = id; setTracking(k != 0, "the joystick box"); } }          // tracking switch position
+    else if (sscanf(b, "B,%ld,T", &id) == 1 && strchr(b, 'T')) { if (id != lastId) { lastId = id; setTracking(!trackingOn, "the joystick box"); } }   // older boxes: toggle
   }
 }
 
@@ -785,7 +789,7 @@ void sendStatus() {
   snprintf(b, sizeof b,
     "{\"on\":%d,\"trk\":%d,\"src\":%d,\"pd\":%.2f,\"td\":%.2f,\"pt\":%.3f,\"tt\":%.3f,\"gp\":%.2f,\"gt\":%.2f,\"pl\":%d,\"tl\":%d,\"dp\":%d,\"dt\":%d,"
     "\"max\":%d,\"ramp\":%.1f,\"tsc\":%.2f,\"tramp\":%.1f,\"rssi\":%d,\"ps\":[%d,%d,%d,%d,%d,%d],\"fw\":%d,\"auto\":%d,\"lat\":%d,\"jfw\":%d,\"jon\":%d,\"ip\":\"%s\",\"jip\":\"%s\",\"ust\":%d,\"upc\":%d,\"utry\":%d,\"chk\":%d,\"obs\":%d,\"jsc\":%.2f,\"heap\":%d,\"blk\":%d,\"msg\":\"%s\",\"sd\":%d,\"inv\":[%d,%d],\"lm\":[%d,%d,%d,%d],\"lv\":[%.3f,%.3f,%.3f,%.3f],"
-    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld]}",
+    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d}",
     motorsOn, trackingOn, src, stepsToDeg(pan, pp), stepsToDeg(tilt, tp), pp / STEPS_PER_TURN, tp / STEPS_PER_TURN, pan.gear, tilt.gear,
     limited(pan), limited(tilt), pan.found, tilt.found, (int)maxRpm, ramp, trackScale, trackRamp, (int)WiFi.RSSI(),
     presetSet[0], presetSet[1], presetSet[2], presetSet[3], presetSet[4], presetSet[5],
@@ -807,7 +811,8 @@ void sendStatus() {
     // the tracker's status and how old it is (ms; -1 never received)
     (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned)trkStat[2], (unsigned)trkStat[3], (unsigned)trkStat[4],
     (unsigned)trkStat[5], (unsigned)trkStat[6], (unsigned)trkStat[7], (unsigned)trkStat[8], (unsigned)trkStat[9],
-    trkStatMs ? (long)(now - trkStatMs) : -1L);
+    trkStatMs ? (long)(now - trkStatMs) : -1L,
+    (int)(stopHeld && !trackingOn));                                       // stopped by STOP: tracking stays blocked
   web.send(200, "application/json", b);
 }
 
@@ -820,8 +825,17 @@ void webSetup() {
     joyInput(web.arg("x").toFloat(), web.arg("y").toFloat(), 0);
     sendStatus();
   });
-  web.on("/stop", []() { ev("STOP pressed on the page"); stopAll(); manualUntil = millis() + MANUAL_HOLD_MS; sendStatus(); });
-  web.on("/trk", []() { trackingOn = !trackingOn; ev("tracking %s on the page", trackingOn ? "ALLOWED" : "BLOCKED"); if (!trackingOn) pan.viscaCmd = tilt.viscaCmd = 0; sendStatus(); });
+  // STOP stops every movement and blocks tracking until someone allows it again (the page's or OBS's Follow switch,
+  // or the joystick box's tracking switch), so the tracker cannot start the head again 3 s later. The sticks and the
+  // presets still work.
+  web.on("/stop", []() {
+    { Lock l; trackingOn = false; stopHeld = true; stopAll(); manualUntil = millis() + MANUAL_HOLD_MS; }
+    ev("STOP pressed: stopped, tracking blocked until someone allows it again");
+    sendStatus();
+  });
+  // /trk?on=1 allows tracking, /trk?on=0 blocks it (the same answer however often it is sent); /trk alone switches it
+  // over, for older OBS plugins.
+  web.on("/trk", []() { setTracking(web.hasArg("on") ? web.arg("on") != "0" : !trackingOn, "the page or OBS"); sendStatus(); });
   web.on("/log", []() {
     String t; t.reserve(NEV * 70 + 80);
     uint32_t u = millis() / 1000;

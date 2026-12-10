@@ -290,13 +290,13 @@ return{s:'Automatic',l:'Automatic: following the biggest person on stage. LOCK t
 function esc(x){return String(x).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 // ---- everything on the page follows the head's status
 function show(s){S=s;var mv=s.src;
-var H=s.ust>0?['Updating…','']:!s.on?['Motors are off','b']:mv==1?['You are driving','j']:mv==2?(s.trk&&s.obs?['Following the presenter','t']:['Moving to a preset','']):mv==3?['Tracking is blocked','']:['Holding still',''];
+var H=s.ust>0?['Updating…','']:!s.on?['Motors are off','b']:mv==1?['You are driving','j']:mv==2?(s.trk&&s.obs?['Following the presenter','t']:['Moving to a preset','']):s.stp?['Stopped','b']:mv==3?['Tracking is blocked','']:['Holding still',''];
 // the tracker's own words when it is talking (the head's own state wins while updating, motors off, or the page's stick)
-var T=(s.ust>0||!s.on||mv==1)?null:trkWords(s.ts);
+var T=(s.ust>0||!s.on||mv==1||s.stp)?null:trkWords(s.ts);
 if(T)H=[T.h,['','t','j','b'][T.lv]||''];
 var Wo=T?trkWho(s.ts):null;
 $('hero').innerHTML=esc(H[0])+(T&&T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'')+(Wo&&Wo.s!=H[0]?' <span class="who '+Wo.c+'">'+esc(Wo.s)+'</span>':'');$('hero').className=H[1]+(T?' lv'+(T.mv?' mv':''):'');
-$('sub').innerHTML=(T?'<span class="why">'+esc(T.d)+'</span>':'')+'<span class="n">Pan '+pos(0,s.pt)+' · Tilt '+pos(1,s.tt)+'</span>'+(T?'':mv==3?' · OBS is sending moves, ignored':s.trk&&s.obs&&mv==0?' · tracking is standing by':'');
+$('sub').innerHTML=(T?'<span class="why">'+esc(T.d)+'</span>':'')+'<span class="n">Pan '+pos(0,s.pt)+' · Tilt '+pos(1,s.tt)+'</span>'+(T?'':s.stp?' · tracking stays off until you turn on Follow the presenter':mv==3?' · OBS is sending moves, ignored':s.trk&&s.obs&&mv==0?' · tracking is standing by':'');
 $('tb').hidden=!(T&&T.pr>=0);if(T&&T.pr>=0)$('tb').firstChild.style.width=T.pr+'%';
 $('cO').className='pi '+(s.obs?'ok':'');$('cJ').className='pi '+(s.jon?'ok':'');$('cW').className='pi '+(s.rssi>=-70?'ok':'wn');
 var a='';if(s.dpw)a+='<button class="a r" onclick="go(\'system\')"><span>The device password is still the default, which is published on the internet. Change it under System, Wi-Fi.</span><em>Change</em></button>';if(!s.dp||!s.dt)a+='<button class="a r" onclick="go(\'system\')"><span>'+(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver'+(s.dp||s.dt?' is':'s are')+' not answering.</span><em>Details</em></button>';
@@ -306,7 +306,7 @@ mapDraw(s);
 var top=dps(0,s.max);$('jh').textContent=top?'full stick = '+(top*s.jsc).toFixed(0)+'° per second':'';
 [].forEach.call($('feel').children,function(b){b.className=Math.abs(b.dataset.v-s.jsc)<.03?'on':''});
 for(var i=0;i<6;i++){var b=$('p'+i),at=s.ps[i]&&Math.abs(s.pp[i][0]-s.pt)<.02&&Math.abs(s.pp[i][1]-s.tt)<.02;b.className='p'+(s.ps[i]?(at?' at':''):' e');b.children[0].textContent=i+1;b.children[1].textContent=s.ps[i]?pName(i):'+ Save here';b.children[2].hidden=!s.ps[i]}
-$('trk').setAttribute('aria-checked',!!s.trk);$('trs').textContent=!s.trk?'Blocked: the head ignores OBS. Joystick and presets still work.':s.obs?'Allowed: OBS face tracking can move the head.':'Allowed, but OBS is not connected.';
+$('trk').setAttribute('aria-checked',!!s.trk);$('trs').textContent=s.stp?'Off after STOP: the head ignores OBS until this is turned on. Joystick and presets still work.':!s.trk?'Blocked: the head ignores OBS. Joystick and presets still work.':s.obs?'Allowed: OBS face tracking can move the head.':'Allowed, but OBS is not connected.';
 var n=setupDraw(s),f=feelNow();[].forEach.call($('fl3').children,function(b,i){b.className=i==f?'on':''});$('recn').textContent=s.gp>0?(f<0?'custom':'worked out for your gears'):'needs the gears';
 function sl(id,v){if(document.activeElement!=$(id))$(id).value=v}sl('max',s.max);sl('jsc',s.jsc);sl('ramp',s.ramp);
 var tp=dps(0,s.max),tt=dps(1,s.max);$('mv').textContent=tp?tp.toFixed(0)+'°/s pan'+(tt?', '+tt.toFixed(0)+'°/s tilt':''):s.max+' RPM at the motor';
@@ -423,7 +423,9 @@ function evLoad(){fetch('/log').then(function(r){return r.text()}).then(function
 function dgLoad(){fetch('/diag').then(function(r){return r.text()}).then(function(t){$('dgt').textContent=t+'page: stick requests '+N.sent+' sent, '+N.ok+' answered, '+N.fail+' failed'+(N.err?' ('+N.err+')':'')+', last reply took '+N.ms+' ms\n'+navigator.userAgent}).catch(function(){$('dgt').textContent='could not load'})}
 function evSel(i){var r=document.createRange();r.selectNodeContents($(i||'evt'));var s=getSelection();s.removeAllRanges();s.addRange(r)}
 $('evd').ontoggle=function(){if(this.open)evLoad()};$('dgd').ontoggle=function(){if(this.open)dgLoad()};
-$('stop').onclick=function(){if(AU)wzAuto();X=Y=0;q('/stop')};$('trk').onclick=function(){q('/trk')};$('au').onclick=function(){q('/set?auto=1')};
+$('stop').onclick=function(){if(AU)wzAuto();X=Y=0;var c=new AbortController(),t=setTimeout(function(){c.abort()},3000);
+fetch('/stop',{signal:c.signal}).then(function(r){return r.json()}).then(show).catch(function(){offline()}).then(function(){clearTimeout(t)})};
+$('trk').onclick=function(){q('/trk?on='+(S.trk?0:1))};$('au').onclick=function(){q('/set?auto=1')};
 $('mo').onclick=function(){if(S.on)ask('Switch the motors off?','The camera is no longer held and may sag forward. Hold it if it is front-heavy.','Switch off',function(){q('/en?on=0')});else q('/en?on=1')};
 $('max').onchange=function(){q('/set?max='+this.value)};$('jsc').onchange=function(){q('/set?jsc='+this.value)};$('ramp').onchange=function(){q('/set?ramp='+this.value)};
 setInterval(function(){if(busy||hold)return;var mvg=act||X||Y;if(mvg||last){busy=true;last=mvg?1:0;var c=new AbortController(),t=setTimeout(function(){c.abort()},2500);var t0=Date.now();N.sent++;fetch('/j?x='+X.toFixed(3)+'&y='+Y.toFixed(3),{signal:c.signal}).then(function(r){return r.json()}).then(function(s){N.ok++;N.ms=Date.now()-t0;N.last=Date.now();show(s)}).catch(function(e){N.fail++;N.err=String(e&&e.name||e)}).then(function(){clearTimeout(t);busy=false;trace()})}
@@ -569,14 +571,14 @@ function trkShow(s){whoShow(s);var T=trkWords(s.ts),k=$('tk');k.hidden=!T;if(!T)
 k.className=(['','g','a','r'][T.lv]||'')+(T.mv?' mv':'');$('tkh').innerHTML=esc(T.h)+(T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'');
 $('tkd').textContent=T.d;$('tkc').textContent=T.c;$('tkc').hidden=!T.c;$('tkb').hidden=T.pr<0;if(T.pr>=0)$('tkb').firstChild.style.width=T.pr+'%'}
 function head(s){H=s;trkShow(s);var w='';if(!(s.gp>0)||!(s.gt>0))w='Gear ratios are not set on the head page, so tracking speeds are not calibrated. ';
-if(!s.trk)w+='Tracking is blocked (CW/CCW button is out). ';if(s.dpw)w+='The device password is still the default: change it on the head page (System, Wi-Fi). ';$('hw').textContent=w;
+if(!s.trk)w+=s.stp?'Tracking is off after STOP: tap the button below to allow it again. ':'Tracking is blocked (CW/CCW button is out). ';if(s.dpw)w+='The device password is still the default: change it on the head page (System, Wi-Fi). ';$('hw').textContent=w;
 $('old').hidden=!!s.v2;$('new').textContent=s.v2?'The tracker sets the movement itself: feel, speed and smoothness are chosen below, in one place.':'';$('adr').textContent='Head '+(s.ip||'?')+'   Joystick '+(s.jip||'not seen');
 if(document.activeElement!=$('tsc'))$('tsc').value=s.tsc;$('v_tsc').textContent=(+s.tsc).toFixed(2)+' x';
 if(document.activeElement!=$('tramp'))$('tramp').value=s.tramp;$('v_tramp').textContent=(+s.tramp).toFixed(1)+' s';
 $('trk').textContent=s.trk?'Face tracking allowed (tap to block)':'Face tracking BLOCKED (tap to allow)';$('trk').className=s.trk?'on':'sv'}
 $('tsc').oninput=function(){$('v_tsc').textContent=(+this.value).toFixed(2)+' x'};$('tsc').onchange=function(){q('/set?tsc='+this.value).then(function(){if(SRC)paint()})};
 $('tramp').oninput=function(){$('v_tramp').textContent=(+this.value).toFixed(1)+' s'};$('tramp').onchange=function(){q('/set?tramp='+this.value)};
-$('trk').onclick=function(){q('/trk')};
+$('trk').onclick=function(){q('/trk?on='+(H.trk?0:1))};
 setInterval(function(){q('/s')},1500);q('/s');
 // ---- SHA-256 (the page is plain http, so the browser's own crypto is not available) ----
 function sha(str){var m=new TextEncoder().encode(str),l=m.length,n=((l+8)>>6)+1,w=new Uint32Array(n*16),i,j;
