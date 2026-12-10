@@ -72,6 +72,7 @@ const uint32_t MANUAL_HOLD_MS = 3000;  // joystick beats face tracking for this 
 const uint32_t DEADMAN_MS     = 600;   // joystick page gone quiet -> stop
 const uint32_t VISCA_DEADMAN_MS = 3000; // OBS / tracker gone quiet while it had the head moving -> stop
 const uint32_t V2_DEADMAN_MS = 600;     // the same for protocol 2, which sends 25-50 commands a second -> ease to a stop
+const uint32_t FINE_DEADMAN_MS = 1500;  // the same for exact speeds (06 7E): repeated every 0.4 s, or after a reply wait of up to 0.7 s
 
 TMC2209Stepper drvTilt(&Serial2, R_SENSE, TILT_ADDR);
 TMC2209Stepper drvPan (&Serial2, R_SENSE, PAN_ADDR);
@@ -131,6 +132,7 @@ uint16_t trkStat[10] = {0};
 uint32_t trkStatMs = 0, trkStatCount = 0;
 uint32_t v2Count = 0;                                  // protocol 2 commands received (diagnostics)
 uint32_t v2Reports = 0, v2Deadman = 0, v2GapMax = 0, v2PrevMs = 0;   // reports sent, stops for silence, longest gap while driving
+bool viscaFine = false; uint32_t fineDeadman = 0;   // the last speed came as exact speeds (06 7E); stops for silence
 // Camera speed in degrees per second for each VISCA speed number, as the Face Tracker plugin assumes it (Sony table).
 const float SONY_PAN[25]  = {0, 0.875f, 1.55f, 2.075f, 2.4f, 2.6f, 2.8f, 3.0f, 3.2f, 3.45f, 3.875f, 4.7f, 6.375f, 9.75f, 14.5f, 19.5f, 25.25f, 31.75f, 38.25f, 46.5f, 59.0f, 74.0f, 89.0f, 104.5f, 120.0f};
 const float SONY_TILT[19] = {0, 0.875f, 1.55f, 2.075f, 3.225f, 4.75f, 6.175f, 8.0f, 10.0f, 12.25f, 15.0f, 18.5f, 23.5f, 30.5f, 39.0f, 48.5f, 58.75f, 69.25f, 80.0f};
@@ -369,6 +371,7 @@ void motionTick(float dt) {
   bool manual = (int32_t)(manualUntil - now) > 0;
   if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && now - viscaLastMs > VISCA_DEADMAN_MS) pan.viscaCmd = tilt.viscaCmd = 0;
   if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && (pan.v2 || tilt.v2) && now - viscaLastMs > V2_DEADMAN_MS) { pan.viscaCmd = tilt.viscaCmd = 0; v2Deadman++; ev("protocol 2: no command for 0.6 s, easing to a stop"); }
+  if ((pan.viscaCmd != 0 || tilt.viscaCmd != 0) && viscaFine && now - viscaLastMs > FINE_DEADMAN_MS) { pan.viscaCmd = tilt.viscaCmd = 0; fineDeadman++; ev("exact speeds: no command for 1.5 s, easing to a stop"); }
   for (Axis *xp : AX) {
     Axis &x = *xp;
     const int ai = xp == &tilt ? 1 : 0;
@@ -478,7 +481,7 @@ int nib4(const uint8_t *p) { return (int16_t)(((p[0] & 15) << 12) | ((p[1] & 15)
 void v2Speeds(const uint8_t *q) {
   int16_t pv = (int16_t)(uint16_t)((q[0] & 15) << 12 | (q[1] & 15) << 8 | (q[2] & 15) << 4 | (q[3] & 15));
   int16_t tv = (int16_t)(uint16_t)((q[4] & 15) << 12 | (q[5] & 15) << 8 | (q[6] & 15) << 4 | (q[7] & 15));
-  viscaLastMs = millis(); v2Count++;
+  viscaLastMs = millis(); v2Count++; viscaFine = false;
   if (v2PrevMs != 0 && viscaLastMs - v2PrevMs < 5000 && viscaLastMs - v2PrevMs > v2GapMax) v2GapMax = viscaLastMs - v2PrevMs;   // longer = not driving
   v2PrevMs = viscaLastMs;
   const float kp = pan.gear > 0 ? pan.gear * STEPS_PER_TURN / 360.0f : 0, kt = tilt.gear > 0 ? tilt.gear * STEPS_PER_TURN / 360.0f : 0;
@@ -569,7 +572,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
       int16_t tv = (int16_t)(uint16_t)((p[8] & 15) << 12 | (p[9] & 15) << 8 | (p[10] & 15) << 4 | (p[11] & 15));
       float ps = fineSps(pan, pv * 0.01f, false), ts = fineSps(tilt, tv * 0.01f, true);
       viscaLastMs = millis();
-      pan.v2 = tilt.v2 = false;
+      pan.v2 = tilt.v2 = false; viscaFine = true;
       pan.viscaCmd  = pv < 0 ? -ps : ps;                                     // + = right
       tilt.viscaCmd = tv < 0 ? ts : -ts;                                     // + = down, as in the standard command
       if (ps != 0 || ts != 0) lastInputMs = millis();
@@ -577,7 +580,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
     } else if (n >= 9 && p[2] == 0x06 && p[3] == 0x01) {                    // pan/tilt drive
       float ps = viscaSps(pan, p[4], false), ts = viscaSps(tilt, p[5], true);
       viscaLastMs = millis();
-      pan.v2 = tilt.v2 = false;
+      pan.v2 = tilt.v2 = false; viscaFine = false;
       pan.viscaCmd  = p[6] == 0x01 ? -ps : (p[6] == 0x02 ? ps : 0);         // 01 left, 02 right
       if (p[6] != 0x03 || p[7] != 0x03) lastInputMs = millis();
       tilt.viscaCmd = p[7] == 0x01 ? ts : (p[7] == 0x02 ? -ts : 0);         // 01 up, 02 down
@@ -903,6 +906,7 @@ void webSetup() {
     snprintf(l, sizeof l, "sticks: page pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets), box pan %.0f tilt %.0f (last heard %ld ms ago, %lu packets)\n", stickCmd[0][0], stickCmd[0][1], stickMs[0] ? (long)(now - stickMs[0]) : -1L, (unsigned long)stickCount[0], stickCmd[1][0], stickCmd[1][1], stickMs[1] ? (long)(now - stickMs[1]) : -1L, (unsigned long)stickCount[1]); t += l;
     snprintf(l, sizeof l, "movement task, longest ever per part: lock wait %lu ms, movement %lu ms, OBS link %lu ms, joystick link %lu ms. OBS replies not sent %lu, stuck OBS connections closed %lu, dead OBS connections replaced %lu\n", (unsigned long)secMax[0], (unsigned long)secMax[1], (unsigned long)secMax[2], (unsigned long)secMax[3], (unsigned long)obsDropped, (unsigned long)obsKicked, (unsigned long)obsReplaced); t += l;
     snprintf(l, sizeof l, "protocol 2 (degrees per second): %s, speed commands %lu, angle reports %lu, stops for 0.6 s of silence %lu, longest gap between commands %lu ms; profile: speed-up %.1f deg/s2, braking %.1f deg/s2, jerk %.0f deg/s3\n", (pan.v2 && viscaLastMs != 0 && now - viscaLastMs < 3000) ? "driving" : "not driving", (unsigned long)v2Count, (unsigned long)v2Reports, (unsigned long)v2Deadman, (unsigned long)v2GapMax, trkAcc, trkDec, trkJerk); t += l;
+    snprintf(l, sizeof l, "exact speeds (06 7E): %s, stops for 1.5 s of silence %lu\n", viscaFine ? "last used" : "not used last", (unsigned long)fineDeadman); t += l;
     snprintf(l, sizeof l, "tracker status: id %u, level %u, %lu received, last %ld ms ago\n", (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned long)trkStatCount, trkStatMs ? (long)(now - trkStatMs) : -1L); t += l;
     snprintf(l, sizeof l, "Wi-Fi %d dBm, free memory %d KB, longest pause: movement task %lu ms, web side %lu ms, page requests %lu\nlast requests (seconds since power-up):\n", (int)WiFi.RSSI(), (int)(ESP.getFreeHeap() / 1024), (unsigned long)ctlMaxMs, (unsigned long)loopMaxMs, (unsigned long)httpCount); t += l;
     for (int i = 0; i < 10; i++) { const char *r = reqLog[(reqHead + i) % 10]; if (r[0]) { t += "  "; t += r; t += '\n'; } }
