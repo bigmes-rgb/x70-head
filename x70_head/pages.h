@@ -310,7 +310,7 @@ $('hero').innerHTML=esc(H[0])+(T&&T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'')+(Wo&
 $('sub').innerHTML=(T?'<span class="why">'+esc(T.d)+'</span>':'')+'<span class="n">Pan '+pos(0,s.pt)+' · Tilt '+pos(1,s.tt)+'</span>'+(T?'':s.stp?' · tracking stays off until you turn on Follow the presenter':mv==3?' · OBS is sending moves, ignored':s.trk&&s.obs&&mv==0?' · tracking is standing by':'');
 $('tb').hidden=!(T&&T.pr>=0);if(T&&T.pr>=0)$('tb').firstChild.style.width=T.pr+'%';
 $('cO').className='pi '+(s.obs?'ok':'');$('cJ').className='pi '+(s.jon?'ok':'');$('cW').className='pi '+(s.rssi>=-70?'ok':'wn');
-var a='';if(s.dpw)a+='<button class="a r" onclick="go(\'system\')"><span>The device password is still the default, which is published on the internet. Change it under System, Wi-Fi.</span><em>Change</em></button>';if(!s.dp||!s.dt)a+='<button class="a r" onclick="go(\'system\')"><span>'+(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver'+(s.dp||s.dt?' is':'s are')+' not answering.</span><em>Details</em></button>';
+var a='';if(!s.dp||!s.dt)a+='<button class="a r" onclick="go(\'system\')"><span>'+(s.dp?'Tilt':s.dt?'Pan':'Both')+' motor driver'+(s.dp||s.dt?' is':'s are')+' not answering.</span><em>Details</em></button>';
 if(s.jft)a+='<button class="a r" onclick="go(\'system\')"><span>Joystick box stick fault. '+jftWords(s.jft)+'</span><em>Details</em></button>';
 if(s.lat>s.fw&&s.fw>0)a+='<button class="a" onclick="go(\'system\')"><span>Build '+s.lat+' is ready to install.</span><em>Update</em></button>';
 if($('al').dataset.h!=a){$('al').innerHTML=a;$('al').dataset.h=a}
@@ -584,7 +584,7 @@ function trkShow(s){whoShow(s);var T=trkWords(s.ts),k=$('tk');k.hidden=!T;if(!T)
 k.className=(['','g','a','r'][T.lv]||'')+(T.mv?' mv':'');$('tkh').innerHTML=esc(T.h)+(T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'');
 $('tkd').textContent=T.d;$('tkc').textContent=T.c;$('tkc').hidden=!T.c;$('tkb').hidden=T.pr<0;if(T.pr>=0)$('tkb').firstChild.style.width=T.pr+'%'}
 function head(s){H=s;trkShow(s);var w='';if(!(s.gp>0)||!(s.gt>0))w='Gear ratios are not set on the head page, so tracking speeds are not calibrated. ';
-if(!s.trk)w+=s.stp?'Tracking is off after STOP: tap the button below to allow it again. ':'Tracking is blocked (CW/CCW button is out). ';if(s.dpw)w+='The device password is still the default: change it on the head page (System, Wi-Fi). ';$('hw').textContent=w;
+if(!s.trk)w+=s.stp?'Tracking is off after STOP: tap the button below to allow it again. ':'Tracking is blocked (CW/CCW button is out). ';$('hw').textContent=w;
 $('old').hidden=!!s.v2;$('new').textContent=s.v2?'The tracker sets the movement itself: feel, speed and smoothness are chosen below, in one place.':'';$('adr').textContent='Head '+(s.ip||'?')+'   Joystick '+(s.jip||'not seen');
 if(document.activeElement!=$('tsc'))$('tsc').value=s.tsc;$('v_tsc').textContent=(+s.tsc).toFixed(2)+' x';
 if(document.activeElement!=$('tramp'))$('tramp').value=s.tramp;$('v_tramp').textContent=(+s.tramp).toFixed(1)+' s';
