@@ -99,7 +99,7 @@ The head is a stock Vidpro MH-430 whose original DC gearmotors were replaced by 
 | Camera | Sony PXW-X70 | XLR handle on, LCD open; HDMI out to the switcher; zoom not yet controlled |
 | Head | Vidpro MH-430 (Bescor MP-360 class), about 6 lb before conversion | Flat base, one 3/8"-16 and two 1/4"-20 holes; on a printed copy of the tripod's quick-release plate (12 mm variant) |
 | Motors | 2 steppers, 200 steps/turn, with pinions on the head's gears | Model and voltage: confirm |
-| Drivers | 2 TMC2209 on UART (addresses: pan 0, tilt 1), R_sense 0.11 ohm | 600 mA run current, holds at half; StealthChop; 128 microsteps |
+| Drivers | 2 TMC2209 on UART (addresses: pan 0, tilt 1), R_sense 0.11 ohm | 600 mA run current, holds at half; StealthChop; 128 microsteps. Two test switches on the page (System, Motor tests; not stored, normal again after a restart): hold at full current, and SpreadCycle ("Strong drive"). They are for finding the start/stop shake: about 20 stick and 20 tracking starts and stops per setting, then the plugin's session log (`gm_dx` per frame around each start and stop) shows which setting changes it. `/diag` reads back each driver's current and drive mode |
 | Controller | ESP32 dev board on a 7 x 9 cm soldered perfboard (interim rig) | A FYSETC E4 (ESP32 + TMC2209) was bought as the later board |
 | Pins | EN 27 (high = motors off, 10k pull-up), pan STEP 25 / DIR 26, tilt STEP 32 / DIR 33, UART RX 16 / TX 17 | From the firmware ("soldering map v3") |
 | Gearing (measured by the setup wizard) | pan 4.22, tilt 3.03 motor turns per head turn | As saved on the owner's head |

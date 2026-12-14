@@ -99,6 +99,7 @@ bool autoUpdate = false;                  // check GitHub by itself and install 
 uint32_t lastInputMs = 0;                // last joystick / OBS command
 uint32_t boxUpdUntil = 0;                // the joystick box may be told to update until then (after an Update both)
 String fwMsg = "";
+String testMsg; uint32_t testMsgMs = 0;  // the motor tests' answer on the page (why a switch was not taken), shown for 8 s
 
 struct Axis {
   const char *name; char key;          // key: 'p' or 't' for saved settings
@@ -260,6 +261,15 @@ void savePreset(int i) {
 }
 
 // ---------------- drivers ----------------
+// Motor tests (System tab of the page). Two things about how the drivers feed the motors can be switched while the
+// head is still, to find what makes the picture shake when a move starts and stops (the commanded speed is a soft S
+// at both ends, so the shake is how the motor, gears and mount answer; audit of 14 Dec 2026):
+//   testHoldFull  hold at the moving current. Normally a still motor is held at half the current: 0.44 s after a stop
+//                 it fades down over about 3 s, and the first step of the next move jumps straight back to full.
+//   testStrong    SpreadCycle in place of StealthChop: the rotor is held to the commanded position more exactly,
+//                 with a faint hiss.
+// Neither is stored: after a restart both are back to normal, so a test cannot be left on for a service by accident.
+bool testHoldFull = false, testStrong = false;
 void configure(TMC2209Stepper &d) {      // the settings proven with the test sketch
   d.begin();
   d.I_scale_analog(false);
@@ -268,10 +278,10 @@ void configure(TMC2209Stepper &d) {      // the settings proven with the test sk
   d.microsteps(MICROSTEPS);
   d.intpol(true);                        // the driver smooths between steps as well
   d.iholddelay(15);                      // fade to the holding current slowly, no nudge after stopping
-  d.en_spreadCycle(!QUIET_MODE);
+  d.en_spreadCycle(testStrong || !QUIET_MODE);
   d.pwm_autoscale(true);
   d.TPOWERDOWN(20);
-  d.rms_current(RUN_MA, 0.5);
+  d.rms_current(RUN_MA, testHoldFull ? 1.0 : 0.5);
   d.GSTAT(0b111);
 }
 void setMotors(bool on);
@@ -831,11 +841,12 @@ void sendStatus() {
   if (src == 0 && !trackingOn && viscaLastMs != 0 && now - viscaLastMs < 2000) src = 3;   // OBS is talking but blocked
   long pp = pan.st ? (long)(pan.st->getCurrentPosition() * sgn(pan)) : 0, tp = tilt.st ? (long)(tilt.st->getCurrentPosition() * sgn(tilt)) : 0;
   int jws = 0; const float jw = joyWidthDeg(&jws);
+  if (testMsg.length() && now - testMsgMs > 8000UL) testMsg = "";
   static char b[2600]; String ipS = WiFi.localIP().toString(), jipS = (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyIP.toString() : String("");
   snprintf(b, sizeof b,
     "{\"on\":%d,\"trk\":%d,\"src\":%d,\"pd\":%.2f,\"td\":%.2f,\"pt\":%.3f,\"tt\":%.3f,\"gp\":%.2f,\"gt\":%.2f,\"pl\":%d,\"tl\":%d,\"dp\":%d,\"dt\":%d,"
     "\"max\":%d,\"ramp\":%.1f,\"tsc\":%.2f,\"tramp\":%.1f,\"rssi\":%d,\"ps\":[%d,%d,%d,%d,%d,%d],\"fw\":%d,\"auto\":%d,\"lat\":%d,\"jfw\":%d,\"jon\":%d,\"ip\":\"%s\",\"jip\":\"%s\",\"ust\":%d,\"upc\":%d,\"utry\":%d,\"chk\":%d,\"obs\":%d,\"jsc\":%.2f,\"heap\":%d,\"blk\":%d,\"msg\":\"%s\",\"sd\":%d,\"inv\":[%d,%d],\"lm\":[%d,%d,%d,%d],\"lv\":[%.3f,%.3f,%.3f,%.3f],"
-    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d,\"jft\":%d,\"jw\":%.1f,\"jws\":%d,\"mv\":%d}",
+    "\"pp\":[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]],\"pn\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"],\"up\":%lu,\"why\":[%d,%d],\"sk\":[%.2f,%.2f,%.2f,%.2f],\"vn\":[%.3f,%.3f],\"dpw\":%d,\"v2\":%d,\"tpro\":[%.1f,%.1f,%.0f],\"ts\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%ld],\"stp\":%d,\"jft\":%d,\"jw\":%.1f,\"jws\":%d,\"mv\":%d,\"mt\":[%d,%d],\"mtm\":\"%s\"}",
     motorsOn, trackingOn, src, stepsToDeg(pan, pp), stepsToDeg(tilt, tp), pp / STEPS_PER_TURN, tp / STEPS_PER_TURN, pan.gear, tilt.gear,
     limited(pan), limited(tilt), pan.found, tilt.found, (int)maxRpm, ramp, trackScale, trackRamp, (int)WiFi.RSSI(),
     presetSet[0], presetSet[1], presetSet[2], presetSet[3], presetSet[4], presetSet[5],
@@ -862,7 +873,7 @@ void sendStatus() {
     (joySeenMs != 0 && millis() - joySeenMs < 6000) ? joyFault : 0,
     // the picture width the sticks work in, degrees (0: pan gear not known, the sticks work as before) and where it
     // came from (2 the tracker now, 1 remembered, 0 assumed 9)
-    pan.gear > 0 ? jw : 0.0f, jws, (int)mayHaveMoved);
+    pan.gear > 0 ? jw : 0.0f, jws, (int)mayHaveMoved, (int)testHoldFull, (int)testStrong, testMsg.c_str());
   web.send(200, "application/json", b);
 }
 
@@ -907,6 +918,21 @@ void webSetup() {
     if (web.hasArg("gp"))   { pan.gear = fmaxf(0, web.arg("gp").toFloat()); prefs.putFloat("pgear", pan.gear); }
     if (web.hasArg("auto")) { autoUpdate = !autoUpdate; prefs.putBool("auto2", autoUpdate); }
     if (web.hasArg("gt"))   { tilt.gear = fmaxf(0, web.arg("gt").toFloat()); prefs.putFloat("tgear", tilt.gear); }
+    if (web.hasArg("mth") || web.hasArg("mts")) {         // motor tests: only while the head is still (a change of drive mode mid-move jolts)
+      testMsgMs = millis();
+      if (headMoving()) testMsg = "Stop the head first, then switch.";
+      else {
+        if (web.hasArg("mth")) testHoldFull = web.arg("mth") == "1";
+        if (web.hasArg("mts")) testStrong = web.arg("mts") == "1";
+        testMsg = "";
+        for (Axis *x : AX) {
+          if (!x->found) { testMsg = String(x->name) + " driver is not answering (12 V off?): it takes the setting when it is back."; continue; }
+          { Lock l; x->drv->en_spreadCycle(testStrong || !QUIET_MODE); x->drv->rms_current(RUN_MA, testHoldFull ? 1.0 : 0.5); }
+          if (x->drv->en_spreadCycle() != (testStrong || !QUIET_MODE)) testMsg = String(x->name) + " driver did not take the drive mode. Try again.";
+        }
+        ev("motor test: hold current %s, drive %s%s", testHoldFull ? "FULL" : "half (normal)", testStrong ? "STRONG (SpreadCycle)" : "quiet (normal)", testMsg.length() ? " - not confirmed by a driver" : "");
+      }
+    }
     sendStatus();
   });
   web.on("/lim", []() {                                 // a = p|t, e = l|r|u|d (set that end here) or c (clear)
@@ -961,7 +987,7 @@ void webSetup() {
   });
   web.on("/diag", []() {                                // everything about why the head is or is not moving, as text to copy
     static const char *WHY[] = {"idle (no command)", "moving", "no stepper", "REFUSED: motors off", "driving to a preset / map point", "REFUSED: at the motor's HIGH limit", "REFUSED: at the motor's LOW limit", "starting / stopping"};
-    String t; t.reserve(2600); char l[300]; uint32_t now = millis();
+    String t; t.reserve(3000); char l[300]; uint32_t now = millis();
     snprintf(l, sizeof l, "X70 head build %d, up %lu s. motors %s, tracking %s, manual hold %ld ms, OBS %s, top %d RPM, slow cap %d RPM\n", FW_BUILD, now / 1000, motorsOn ? "ON" : "OFF", trackingOn ? "allowed" : "blocked", (long)(int32_t)(manualUntil - now), obsUp ? "connected" : "not connected", (int)maxRpm, (int)SLOW_CAP_RPM); t += l;
     for (int i = 0; i < 2; i++) {
       Axis &x = *AX[i];
@@ -975,6 +1001,16 @@ void webSetup() {
     { int js = 0; const float jw = joyWidthDeg(&js);
       snprintf(l, sizeof l, "joystick: full stick %s, picture %.1f deg (%s): pan %.1f deg/s, tilt %.1f deg/s\n", pan.gear > 0 || tilt.gear > 0 ? "in picture widths" : "share of the top speed (gears not known)", jw,
                js == 2 ? "from the tracker now" : js == 1 ? "remembered" : "assumed", pan.gear > 0 ? joyTopSps(pan) / stepsPerDeg(pan) : 0.0f, tilt.gear > 0 ? joyTopSps(tilt) / stepsPerDeg(tilt) : 0.0f); t += l; }
+    // what the drivers themselves say (read back over their line; only while still, so a move is not disturbed):
+    // the current they feed the motor right now, of 31 steps, and the drive mode in use
+    if (!headMoving()) {
+      snprintf(l, sizeof l, "motor test: hold current %s, drive %s.", testHoldFull ? "FULL" : "half (normal)", testStrong ? "STRONG (SpreadCycle)" : "quiet (normal)"); t += l;
+      for (Axis *x : AX) {
+        if (!x->found) { snprintf(l, sizeof l, " %s driver not answering.", x->name); t += l; continue; }
+        snprintf(l, sizeof l, " %s driver: current now %d of 31, %s.", x->name, (int)x->drv->cs_actual(), x->drv->stealth() ? "quiet drive" : "strong drive"); t += l;
+      }
+      t += " (Held at half, the current falls to about half its moving value within 4 s of a stop.)\n";
+    } else { snprintf(l, sizeof l, "motor test: hold current %s, drive %s (drivers not read while moving)\n", testHoldFull ? "FULL" : "half (normal)", testStrong ? "STRONG (SpreadCycle)" : "quiet (normal)"); t += l; }
     snprintf(l, sizeof l, "exact speeds (06 7E): %s, stops for 1.5 s of silence %lu\n", viscaFine ? "last used" : "not used last", (unsigned long)fineDeadman); t += l;
     snprintf(l, sizeof l, "tracker status: id %u, level %u, %lu received, last %ld ms ago\n", (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned long)trkStatCount, trkStatMs ? (long)(now - trkStatMs) : -1L); t += l;
     snprintf(l, sizeof l, "Wi-Fi %d dBm, free memory %d KB, longest pause: movement task %lu ms, web side %lu ms, page requests %lu\nlast requests (seconds since power-up):\n", (int)WiFi.RSSI(), (int)(ESP.getFreeHeap() / 1024), (unsigned long)ctlMaxMs, (unsigned long)loopMaxMs, (unsigned long)httpCount); t += l;
