@@ -52,15 +52,25 @@ const char *DEFAULT_PASS = "x70head123";   // device password until you change i
 #include "x70_motion_profile.h"
 #include "x70_joystick_feel.h"   // how the sticks drive the head (page, OBS window, joystick box); tested on a PC
 
-// ---- pins (soldering map v3) ----
-const int EN_PIN    = 27;  // both drivers' EN. HIGH = motors off (the 10k holds it HIGH at start-up)
-const int TILT_STEP = 32, TILT_DIR = 33;
-const int PAN_STEP  = 25, PAN_DIR  = 26;
-const int UART_RX   = 16, UART_TX  = 17;
+// ---- boards ----
+// Two boards run this firmware. At start-up it finds out which one it is on by asking for the drivers on each board's
+// line (the FYSETC E4 first: on the hand-wired board its pins 21/22 are not connected); a board found once is
+// remembered, so a start without 12 V (drivers silent) still uses the right pins. If the other board's drivers answer
+// later, the head notes it and restarts on that board.
+//  hand-wired (soldering map v3): EN 27 (HIGH = motors off, 10k pull-up), pan STEP 25 / DIR 26, tilt STEP 32 / DIR 33,
+//                                 drivers' line RX 16 / TX 17, pan address 0, tilt 1
+//  FYSETC E4: EN 25 (shared by its four drivers), pan = X socket (STEP 27 / DIR 26, address 1), tilt = Y socket
+//             (STEP 33 / DIR 32, address 3), drivers' line RX 21 / TX 22. Same sense resistors (0.11 ohm). Its Z and E
+//             drivers, heater and fan outputs (GPIO 2, 4, 13, 12, 14, 16, 17) are never driven.
+struct BoardPins { const char *name; uint8_t id; int en, panStep, panDir, tiltStep, tiltDir, rx, tx; uint8_t panAddr, tiltAddr; };
+const BoardPins BOARD_V3 = {"hand-wired board", 1, 27, 25, 26, 32, 33, 16, 17, 0, 1};
+const BoardPins BOARD_E4 = {"FYSETC E4", 2, 25, 27, 26, 33, 32, 21, 22, 1, 3};
+const BoardPins *board = &BOARD_V3;
+#define isE4() (board == &BOARD_E4)   // (a macro: a function here would come before the types the build declares)
+int EN_PIN = 27, TILT_STEP = 32, TILT_DIR = 33, PAN_STEP = 25, PAN_DIR = 26;   // the board's, set at start-up
 
 // ---- drivers ----
 const float    R_SENSE    = 0.11f;
-const uint8_t  TILT_ADDR  = 1, PAN_ADDR = 0;
 const uint16_t RUN_MA     = 600;     // motor current while moving (it holds at half of this)
 const bool     QUIET_MODE = true;    // true = StealthChop (silent). false = SpreadCycle (noisier, a bit stronger)
 
@@ -76,8 +86,8 @@ const uint32_t VISCA_DEADMAN_MS = 3000; // OBS / tracker gone quiet while it had
 const uint32_t V2_DEADMAN_MS = 600;     // the same for protocol 2, which sends 25-50 commands a second -> ease to a stop
 const uint32_t FINE_DEADMAN_MS = 1500;  // the same for exact speeds (06 7E): repeated every 0.4 s, or after a reply wait of up to 0.7 s
 
-TMC2209Stepper drvTilt(&Serial2, R_SENSE, TILT_ADDR);
-TMC2209Stepper drvPan (&Serial2, R_SENSE, PAN_ADDR);
+TMC2209Stepper drvPanV3(&Serial2, R_SENSE, 0), drvTiltV3(&Serial2, R_SENSE, 1);   // hand-wired board
+TMC2209Stepper drvPanE4(&Serial2, R_SENSE, 1), drvTiltE4(&Serial2, R_SENSE, 3);   // FYSETC E4: X and Y
 FastAccelStepperEngine engine;
 WebServer  web(80);
 HTTPUpdateServer webUpdater;
@@ -114,8 +124,8 @@ struct Axis {
   bool  trk;                           // the move in progress came from face tracking / OBS (uses the tracking ease)
   bool  v2;                            // ... with protocol 2 (degrees per second): the S-curve profile instead of the ease
 };
-Axis pan  = {"pan",  'p', nullptr, &drvPan,  false, false, 0, false, false, 0, 0, 0, 0, 0, 0, false, 0};
-Axis tilt = {"tilt", 't', nullptr, &drvTilt, false, false, 0, false, false, 0, 0, 0, 0, 0, 0, false, 0};
+Axis pan  = {"pan",  'p', nullptr, &drvPanV3,  false, false, 0, false, false, 0, 0, 0, 0, 0, 0, false, 0};
+Axis tilt = {"tilt", 't', nullptr, &drvTiltV3, false, false, 0, false, false, 0, 0, 0, 0, 0, 0, false, 0};
 Axis *AX[2] = {&pan, &tilt};
 
 float joyScale = 0.5f;     // joystick full deflection = this share of the top speed (page slider)
@@ -335,8 +345,34 @@ volatile bool wireAbort = false;        // set by STOP, motors off, a preset or 
 unsigned long lastDrvCheck = 0;
 // Runs once a second while the head is still. Lets 12 V and USB be plugged in any order:
 // a driver that appears late, or that lost power and came back, is set up again automatically.
+// The drivers' line of the other board: do its drivers answer? (Only asked while neither of this board's answers.)
+bool boardAnswers(const BoardPins &b) {
+  TMC2209Stepper &p = &b == &BOARD_E4 ? drvPanE4 : drvPanV3, &t = &b == &BOARD_E4 ? drvTiltE4 : drvTiltV3;
+  Serial2.end(); Serial2.begin(115200, SERIAL_8N1, b.rx, b.tx); delay(20);
+  bool ok = false;
+  for (int i = 0; i < 2 && !ok; i++) { ok = p.version() == 0x21 || t.version() == 0x21; if (!ok) delay(20); }
+  return ok;
+}
 void driverWatch() {
   if (wireBusy) return;
+  // Neither driver answers for 10 s: is this the other board (first start without 12 V, then the 12 V came on)?
+  { static uint32_t silentSince = 0, lastProbe = 0; const uint32_t now = millis();
+    if (pan.found || tilt.found) silentSince = 0;
+    else {
+      if (!silentSince) silentSince = now;
+      if (now - silentSince > 10000 && now - lastProbe > 5000) {
+        lastProbe = now;
+        const BoardPins &other = isE4() ? BOARD_V3 : BOARD_E4;
+        const bool there = boardAnswers(other);
+        Serial2.end(); Serial2.begin(115200, SERIAL_8N1, board->rx, board->tx); delay(20);
+        if (there) {
+          prefs.putUChar("board", other.id);
+          ev("drivers answer on the %s: restarting on it", other.name);
+          delay(300); ESP.restart();
+        }
+      }
+    }
+  }
   static uint8_t miss[2] = {0, 0};
   bool changed = false; int i = 0;
   for (Axis *x : AX) {
@@ -518,7 +554,7 @@ void WireM::measure(Axis &x, Axis &other, int dirPin, int otherDirPin, WireM &m)
     }
     if (ok && ook) {
       // the other driver's DIR should be 0 then 1; if it follows ours (1 then 0), the two DIR lines touch
-      if (bitOf(oa, 9) == 1 && bitOf(ob, 9) == 0) m.bridge = "the two DIR lines touch (D26 and D33, or their wires)";
+      if (bitOf(oa, 9) == 1 && bitOf(ob, 9) == 0) m.bridge = isE4() ? "the two DIR lines touch (a fault on the board)" : "the two DIR lines touch (D26 and D33, or their wires)";
       else if (bitOf(oa, 7) != bitOf(ob, 7)) m.bridge = "the other driver's STEP follows a DIR line: a STEP and a DIR line touch";
     }
   }                                                          // (the step library sets DIR again at the start of a move from standstill)
@@ -581,8 +617,10 @@ const char *WireM::verdict(const Axis &x, const WireM &m, const WireM *ref, cons
   const bool isTilt = &x == &tilt;
   const int expect = 24 * 256 / MICROSTEPS;
   static char buf[640];
-  const char *stepW = isTilt ? "wire 10 (D32 to the tilt driver's STEP)" : "wire 8 (D25 to the pan driver's STEP)";
-  const char *dirW = isTilt ? "wire 11 (D33 to the tilt driver's DIR)" : "wire 9 (D26 to the pan driver's DIR)";
+  const char *stepW = isE4() ? (isTilt ? "the E4's Y driver STEP (GPIO 33, on the board itself)" : "the E4's X driver STEP (GPIO 27, on the board itself)")
+                              : isTilt ? "wire 10 (D32 to the tilt driver's STEP)" : "wire 8 (D25 to the pan driver's STEP)";
+  const char *dirW = isE4() ? (isTilt ? "the E4's Y driver DIR (GPIO 32, on the board itself)" : "the E4's X driver DIR (GPIO 26, on the board itself)")
+                            : isTilt ? "wire 11 (D33 to the tilt driver's DIR)" : "wire 9 (D26 to the pan driver's DIR)";
   if (!m.found) { *code = "no driver"; return "driver not answering (12 V off?)."; }
   if (m.restartedBefore) { *code = "HAD RESTARTED";
     return "THE DRIVER HAD LOST ITS SETTINGS before the check: it restarted at some point because its 12 V or ground dropped, and was running at its pin step size and its own current. It has been set up again now; run the check once more. If this keeps happening: a weak 12 V or ground joint at that driver."; }
@@ -1247,7 +1285,7 @@ void webSetup() {
   web.on("/diag", []() {                                // everything about why the head is or is not moving, as text to copy
     static const char *WHY[] = {"idle (no command)", "moving", "no stepper", "REFUSED: motors off", "driving to a preset / map point", "REFUSED: at the motor's HIGH limit", "REFUSED: at the motor's LOW limit", "starting / stopping"};
     String t; t.reserve(3000); char l[300]; uint32_t now = millis();
-    snprintf(l, sizeof l, "X70 head build %d, up %lu s. motors %s, tracking %s, manual hold %ld ms, OBS %s, top %d RPM, slow cap %d RPM\n", FW_BUILD, now / 1000, motorsOn ? "ON" : "OFF", trackingOn ? "allowed" : "blocked", (long)(int32_t)(manualUntil - now), obsUp ? "connected" : "not connected", (int)maxRpm, (int)SLOW_CAP_RPM); t += l;
+    snprintf(l, sizeof l, "X70 head build %d on the %s, up %lu s. motors %s, tracking %s, manual hold %ld ms, OBS %s, top %d RPM, slow cap %d RPM\n", FW_BUILD, board->name, now / 1000, motorsOn ? "ON" : "OFF", trackingOn ? "allowed" : "blocked", (long)(int32_t)(manualUntil - now), obsUp ? "connected" : "not connected", (int)maxRpm, (int)SLOW_CAP_RPM); t += l;
     for (int i = 0; i < 2; i++) {
       Axis &x = *AX[i];
       long pos = x.st ? x.st->getCurrentPosition() : 0;
@@ -1383,15 +1421,29 @@ void wifiRetry(uint32_t now) {
 // ---------------- start-up ----------------
 void controlTask(void *);
 void setup() {
-  pinMode(EN_PIN, OUTPUT); digitalWrite(EN_PIN, HIGH);          // motors off until everything is ready
+  // motors off on either board until everything is ready: 27 is the hand-wired board's EN (and the E4's pan STEP), 25 the
+  // E4's EN (and the hand-wired board's pan STEP). A step input held high does nothing while its driver is off.
+  pinMode(27, OUTPUT); digitalWrite(27, HIGH);
+  pinMode(25, OUTPUT); digitalWrite(25, HIGH);
   motLock = xSemaphoreCreateRecursiveMutex(); evLock = xSemaphoreCreateMutex();
   Serial.begin(115200);
-  Serial2.begin(115200, SERIAL_8N1, UART_RX, UART_TX);
   delay(300);
   Serial.printf("\n=== X70 head firmware, build %d ===\n", FW_BUILD);
   { static const char *why[] = {"unknown", "power-up", "external reset", "restart by the firmware", "CRASH (panic)", "CRASH (watchdog)", "CRASH (watchdog)", "CRASH (watchdog)", "deep sleep", "POWER DIP (brown-out)", "SDIO"};
     int r = (int)esp_reset_reason(); ev("started, build %d: %s", FW_BUILD, r >= 0 && r <= 10 ? why[r] : "unknown"); }
   loadAll();
+  { // which board? its drivers answer on its own line; otherwise the one remembered (a start without 12 V)
+    const uint8_t kept = prefs.getUChar("board", 0);
+    const bool e4 = boardAnswers(BOARD_E4), v3 = !e4 && boardAnswers(BOARD_V3);
+    board = e4 ? &BOARD_E4 : v3 ? &BOARD_V3 : kept == BOARD_E4.id ? &BOARD_E4 : &BOARD_V3;
+    if ((e4 || v3) && kept != board->id) prefs.putUChar("board", board->id);
+    EN_PIN = board->en; PAN_STEP = board->panStep; PAN_DIR = board->panDir; TILT_STEP = board->tiltStep; TILT_DIR = board->tiltDir;
+    pan.drv = isE4() ? &drvPanE4 : &drvPanV3; tilt.drv = isE4() ? &drvTiltE4 : &drvTiltV3;
+    digitalWrite(PAN_STEP, LOW);                                // the other of 25/27 is this board's pan STEP
+    Serial2.end(); Serial2.begin(115200, SERIAL_8N1, board->rx, board->tx); delay(20);
+    ev("board: %s (%s)", board->name, (e4 || v3) ? "its drivers answered" : kept ? "remembered; drivers not answering yet" : "assumed; drivers not answering yet");
+    Serial.printf("Board: %s\n", board->name);
+  }
   otaStart();
 
   for (Axis *x : AX) {
