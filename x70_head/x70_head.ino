@@ -395,6 +395,76 @@ void gotoPos(long p, long t) {
   lastMoveMs = millis();
 }
 
+// ---------------- wiring check ----------------
+// Asks each motor's driver whether current gets through both of the motor's coils. The driver can only tell while the
+// motor is being stepped in SpreadCycle (its "open load" flags are a hint at standstill and in the quiet drive), so
+// each axis in turn is switched to SpreadCycle and stepped 2 full steps out and back, slowly (about 1 degree of
+// camera, away from the nearer limit), while its flags are read 25 times a second. Pan is checked first: the same
+// motor on a healthy line is the yardstick (if pan shows "open" too, the check cannot be trusted on this supply).
+// Only on request (System, Motor tests), only while the head is still and not following anyone.
+String wireResult;                      // the last check, for /diag
+const char *wireAxis(Axis &x, String &out) {
+  char l[220];
+  if (!x.found || !x.st) { snprintf(l, sizeof l, "%s: driver not answering (12 V off?)\n", x.name); out += l; return "no driver"; }
+  uint8_t psum; uint16_t cs0;
+  { Lock k; psum = x.drv->pwm_scale_sum(); cs0 = x.drv->cs_actual(); }    // quiet drive, still: how hard it has to push
+  { Lock k; x.drv->en_spreadCycle(true); }
+  delay(60);
+  const long home = x.st->getCurrentPosition();
+  const long room = 2 * (long)MICROSTEPS + 3 * (long)MICROSTEPS;
+  const int dir = (x.hasHi && x.hasLo && x.hi - home < room) ? -1 : 1;
+  bool ola = false, olb = false, s2ga = false, s2gb = false, s2v = false, ot = false; uint16_t csMax = 0; int reads = 0, bad = 0;
+  for (int leg = 0; leg < 2; leg++) {
+    { Lock k; x.webCmd = x.viscaCmd = 0; x.v = x.a = 0;
+      x.st->setSpeedInHz(2 * MICROSTEPS); x.st->setAcceleration(8 * MICROSTEPS); x.st->setLinearAcceleration(0);
+      x.st->moveTo(leg == 0 ? home + dir * 2L * MICROSTEPS : home); x.going = true; }
+    const uint32_t t0 = millis();
+    while (millis() - t0 < 3000) {
+      delay(40);
+      bool run; { Lock k; run = x.st->isRunning() && x.going; }
+      if (!run) break;
+      uint32_t d; { Lock k; d = x.drv->DRV_STATUS(); }
+      if (d == 0 || d == 0xFFFFFFFF) { bad++; continue; }               // no answer on the line
+      reads++;
+      ola |= d & (1UL << 6); olb |= d & (1UL << 7);                      // DRV_STATUS bits (TMC2209)
+      s2ga |= d & (1UL << 2); s2gb |= d & (1UL << 3); s2v |= d & ((1UL << 4) | (1UL << 5)); ot |= d & (1UL << 1);
+      const uint16_t cs = (d >> 16) & 31; if (cs > csMax) csMax = cs;
+    }
+    if (x.webCmd != 0 || x.viscaCmd != 0) break;                          // someone took the stick: stop checking
+  }
+  { Lock k; x.drv->en_spreadCycle(testStrong || !QUIET_MODE); }
+  const char *v = reads < 5 ? "not checked (the driver did not answer while stepping, or the stick took over)"
+                : (s2ga || s2gb || s2v) ? "SHORT CIRCUIT on a coil: bare wires touching, or the driver damaged. Switch off the 12 V"
+                : (ola && olb) ? "NO CURRENT in either coil: motor unplugged, or its 4 wires paired wrongly"
+                : ola ? "COIL A NOT CONNECTED: a broken wire, loose plug or cracked joint on one coil"
+                : olb ? "COIL B NOT CONNECTED: a broken wire, loose plug or cracked joint on one coil"
+                : ot ? "driver too hot" : "both coils carry current: wiring OK";
+  snprintf(l, sizeof l, "%s: %s.\n  (flags while stepping: open A %d, open B %d, short to ground A %d B %d, short to supply %d, hot %d; current up to %u of 31; %d reads, %d unanswered; quiet drive at rest pushes %u of 255, current %u)\n",
+           x.name, v, ola, olb, s2ga, s2gb, s2v, ot, csMax, reads, bad, psum, cs0);
+  out += l;
+  return reads < 5 ? "not checked" : (s2ga || s2gb || s2v) ? "SHORT" : (ola && olb) ? "NO CURRENT" : ola ? "COIL A OPEN" : olb ? "COIL B OPEN" : ot ? "HOT" : "OK";
+}
+// Why a check cannot start now ("" it can).
+const char *wireRefusal() {
+  if (!motorsOn) return "Not checked: the motors are off. Switch them on first.";
+  if (headMoving()) return "Not checked: the head is moving. Let it stand still first.";
+  if (trackingOn && obsUp) return "Not checked: tracking is on and OBS is connected, so the camera may be on air. Block tracking first (CW/CCW switch).";
+  return "";
+}
+volatile bool wireBusy = false;
+void wiringCheck() {
+  String out = "Wiring check (each motor stepped about 1 degree out and back, slowly):\n";
+  const char *rp = wireAxis(pan, out);
+  const char *rt = wireAxis(tilt, out);
+  if (strcmp(rp, "OK") != 0 && strcmp(rp, "no driver") != 0 && strcmp(rt, "OK") != 0)
+    out += "Pan shows a fault too: if pan moves normally, the check cannot be trusted on this power supply.\n";
+  ev("wiring check: pan %s, tilt %s", rp, rt);
+  uint32_t u = millis() / 1000; char h[48]; snprintf(h, sizeof h, "[at %lu:%02lu:%02lu since power-up] ", (unsigned long)(u / 3600), (unsigned long)(u / 60 % 60), (unsigned long)(u % 60));
+  wireResult = String(h) + out;
+}
+// In its own task, so the page and the head's other work carry on while it steps the motors (about 5 s).
+void wireTask(void *) { wiringCheck(); wireBusy = false; vTaskDelete(nullptr); }
+
 // Runs 100 times a second. Eases each axis toward the speed that was asked for and never passes a limit.
 void motionTick(float dt) {
   uint32_t now = millis();
@@ -897,6 +967,16 @@ void webSetup() {
   // /trk?on=1 allows tracking, /trk?on=0 blocks it (the same answer however often it is sent); /trk alone switches it
   // over, for older OBS plugins.
   web.on("/trk", []() { setTracking(web.hasArg("on") ? web.arg("on") != "0" : !trackingOn, "the page or OBS"); sendStatus(); });
+  web.on("/wire", []() {                                // start the wiring check; /wire?r=1 asks for its result
+    web.sendHeader("Cache-Control", "no-store");
+    if (web.hasArg("r")) { web.send(200, "text/plain", wireBusy ? String("running") : wireResult); return; }
+    if (wireBusy) { web.send(200, "text/plain", "running"); return; }
+    const char *no = wireRefusal();
+    if (*no) { web.send(200, "text/plain", no); return; }
+    wireBusy = true;
+    if (xTaskCreate(wireTask, "wire", 6144, nullptr, 1, nullptr) != pdPASS) { wireBusy = false; web.send(200, "text/plain", "Not checked: the head could not start the check (memory). Try again."); return; }
+    web.send(200, "text/plain", "running");
+  });
   web.on("/log", []() {
     String t; t.reserve(NEV * 70 + 80);
     uint32_t u = millis() / 1000;
@@ -1011,6 +1091,7 @@ void webSetup() {
       }
       t += " (Held at half, the current falls to about half its moving value within 4 s of a stop.)\n";
     } else { snprintf(l, sizeof l, "motor test: hold current %s, drive %s (drivers not read while moving)\n", testHoldFull ? "FULL" : "half (normal)", testStrong ? "STRONG (SpreadCycle)" : "quiet (normal)"); t += l; }
+    t += wireBusy ? String("wiring check: running\n") : wireResult.length() ? wireResult : String("wiring check: not run since power-up (System, Motor tests, Check the wiring)\n");
     snprintf(l, sizeof l, "exact speeds (06 7E): %s, stops for 1.5 s of silence %lu\n", viscaFine ? "last used" : "not used last", (unsigned long)fineDeadman); t += l;
     snprintf(l, sizeof l, "tracker status: id %u, level %u, %lu received, last %ld ms ago\n", (unsigned)trkStat[0], (unsigned)trkStat[1], (unsigned long)trkStatCount, trkStatMs ? (long)(now - trkStatMs) : -1L); t += l;
     snprintf(l, sizeof l, "Wi-Fi %d dBm, free memory %d KB, longest pause: movement task %lu ms, web side %lu ms, page requests %lu\nlast requests (seconds since power-up):\n", (int)WiFi.RSSI(), (int)(ESP.getFreeHeap() / 1024), (unsigned long)ctlMaxMs, (unsigned long)loopMaxMs, (unsigned long)httpCount); t += l;

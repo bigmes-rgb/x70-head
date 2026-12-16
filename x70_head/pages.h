@@ -171,7 +171,10 @@ nav a svg{display:block;margin:0 auto 2px;width:22px;height:22px;fill:none;strok
 <p style="font-size:13px;color:var(--dm);margin:12px 0">For finding what makes the picture shake when a move starts or stops. Switch one, make about 20 starts and stops with the stick and 20 with tracking, then switch it back. Only while the head is still. Both are back to normal after a restart.</p>
 <button class="sw" id="mth" role="switch"><span><b>Hold at full current</b><small>Normal: a still motor is held at half current and jumps to full at the first step. On: no jump. The motors run warmer.</small></span><span class="tg"></span></button>
 <button class="sw" id="mtst" role="switch" style="margin-top:12px"><span><b>Strong drive</b><small>Normal: quiet drive. On: the motor is held to its position more exactly, with a faint hiss.</small></span><span class="tg"></span></button>
-<p id="mtm" style="font-size:13px;color:var(--ac);margin:12px 0 0" hidden></p></details></div>
+<p id="mtm" style="font-size:13px;color:var(--ac);margin:12px 0 0" hidden></p>
+<div class="row" style="margin-top:16px"><button id="wrb" onclick="wireGo()">Check the wiring</button></div>
+<p style="font-size:13px;color:var(--dm);margin:8px 0 0">Asks each motor's driver whether current gets through both coils of its motor. Each motor turns about 1&deg; and back, slowly. Block tracking first.</p>
+<pre id="wrt" hidden></pre></details></div>
 <div class="c"><button class="sw" id="mo" role="switch"><span><b>Motors powered</b><small>Off lets you move the camera by hand. It may sag.</small></span><span class="tg"></span></button></div>
 </section>
 </div>
@@ -443,6 +446,10 @@ function evSel(i){var r=document.createRange();r.selectNodeContents($(i||'evt'))
 $('evd').ontoggle=function(){if(this.open)evLoad()};$('dgd').ontoggle=function(){if(this.open)dgLoad()};
 $('stop').onclick=function(){if(AU)wzAuto();X=Y=0;var c=new AbortController(),t=setTimeout(function(){c.abort()},3000);
 fetch('/stop',{signal:c.signal}).then(function(r){return r.json()}).then(show).catch(function(){offline()}).then(function(){clearTimeout(t)})};
+function wireGo(){var b=$('wrb'),o=$('wrt'),n=0;b.disabled=true;o.hidden=false;o.textContent='Checking, about 5 seconds…';
+function ask(u){var c=new AbortController(),t=setTimeout(function(){c.abort()},4000);return fetch(u,{signal:c.signal}).then(function(r){return r.text()}).finally(function(){clearTimeout(t)})}
+function poll(){ask('/wire?r=1').then(function(x){if(x=='running'&&++n<30){setTimeout(poll,700);return}o.textContent=x=='running'?'No result after 20 s. Try again.':x;b.disabled=false}).catch(function(){if(++n<30)setTimeout(poll,700);else{o.textContent='No answer from the head.';b.disabled=false}})}
+ask('/wire').then(function(x){if(x=='running')setTimeout(poll,700);else{o.textContent=x;b.disabled=false}}).catch(function(){o.textContent='No answer from the head.';b.disabled=false})}
 $('trk').onclick=function(){q('/trk?on='+(S.trk?0:1))};$('au').onclick=function(){q('/set?auto=1')};$('mth').onclick=function(){q('/set?mth='+((S.mt||[0,0])[0]?0:1))};$('mtst').onclick=function(){q('/set?mts='+((S.mt||[0,0])[1]?0:1))};
 $('mo').onclick=function(){if(S.on)ask('Switch the motors off?','The camera is no longer held and may sag forward. Hold it if it is front-heavy. If it moves, presets and limits will be off by as much.','Switch off',function(){q('/en?on=0')});else q('/en?on=1')};
 $('max').onchange=function(){q('/set?max='+this.value)};$('jsc').onchange=function(){q('/set?jsc='+this.value)};$('ramp').onchange=function(){q('/set?ramp='+this.value)};
