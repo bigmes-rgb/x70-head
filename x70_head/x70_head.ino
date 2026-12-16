@@ -331,6 +331,7 @@ bool driversDown = false;                // true while a driver is not answering
 // The wiring check (below) talks to the drivers from its own task. While it runs, nothing else uses the drivers'
 // line: the two would talk over each other on the one wire, and replies would be lost or mixed up.
 volatile bool wireBusy = false;
+volatile bool wireAbort = false;        // set by STOP, motors off, a preset or an update: the check stops moving at once
 unsigned long lastDrvCheck = 0;
 // Runs once a second while the head is still. Lets 12 V and USB be plugged in any order:
 // a driver that appears late, or that lost power and came back, is set up again automatically.
@@ -359,6 +360,7 @@ void driverWatch() {
 }
 void setMotors(bool on) {
   Lock l;
+  if (!on) wireAbort = true;
   if (!on) { stickClear(); for (Axis *x : AX) { if (x->st) x->st->forceStop(); x->v = x->a = 0; x->going = false; x->webCmd = x->viscaCmd = 0; } }
   digitalWrite(EN_PIN, on ? LOW : HIGH);
   if (!on && motorsOn) motorsOffMs = millis();
@@ -371,7 +373,7 @@ void setMotors(bool on) {
 }
 
 // ---------------- motion ----------------
-void stopAll() { Lock l; stickClear(); for (Axis *x : AX) { x->webCmd = x->viscaCmd = 0; if (x->going) { x->going = false; if (x->st) x->st->stopMove(); } } }
+void stopAll() { Lock l; wireAbort = true; stickClear(); for (Axis *x : AX) { x->webCmd = x->viscaCmd = 0; if (x->going) { x->going = false; if (x->st) x->st->stopMove(); } } }
 
 long clampToLimits(const Axis &x, long p) {
   if (!limited(x)) return p;               // one end alone is only remembered: nothing is fenced in until both are set
@@ -382,6 +384,7 @@ long clampToLimits(const Axis &x, long p) {
 
 void gotoPos(long p, long t) {
   Lock l;
+  wireAbort = true;                        // a preset or map move ends a running wiring check
   if (!motorsOn) return;
   long tgt[2] = {clampToLimits(pan, p), clampToLimits(tilt, t)};
   for (int i = 0; i < 2; i++) {
@@ -400,157 +403,228 @@ void gotoPos(long p, long t) {
 }
 
 // ---------------- wiring check ----------------
-// Checks the whole path from this board to each motor, using what the driver itself reports back:
-//  1. DIR: the DIR line is set high, then low, and the driver is asked which level it sees on its DIR pin (IOIN). The
-//     other driver is asked too: if it follows, the two lines touch.
+// Checks the whole path from this board to each motor, using what each driver itself reports back:
+//  0. First, has the driver kept its settings? A driver that restarted (its 12 V or ground dropped) falls back to the
+//     step size set by its address pins and its own current: it is set up again and not moved.
+//  1. DIR: this axis's DIR line is set high while the other axis's is low, then the other way round, and both drivers
+//     are asked which levels they see on their DIR and STEP pins (IOIN). That shows a DIR that does not arrive, and two
+//     lines that touch (D33 sits between D32 and D25 on the board, D26 between D25 and D27).
 //  2. STEP and DIR together: the motor is stepped 24 microsteps out and 24 back, and the driver's own step counter
 //     (MSCNT, 1024 per 4 full steps) is read before and after each. Pulses that do not arrive leave it still; a DIR that
-//     does not arrive makes both moves count the same way; a driver that lost its settings counts by another amount.
-//  3. Current: stepped 2 full steps out in the quiet drive while reading how hard the driver has to push to get its
-//     current into the motor (PWM_SCALE_SUM), then back in SpreadCycle while reading its fault flags. A coil that takes no
-//     current makes it push to the top; pan, on a line that works, is the yardstick.
-//  4. The driver's own error flags (GSTAT: driver error, low voltage on its charge pump = a weak 12 V or ground joint).
-// About 1 degree of camera, away from the nearer limit. Only on request (System, Motor tests), only while the head is
-// still and not following anyone. Every read is checked (a failed read is counted as unanswered, never as a value).
-// (Builds 54 and 55 judged by the open-coil flags and by the push alone, and advised looking at the mechanics: they could
-// not see a STEP, DIR or driver fault. Corrected here.)
+//     does not arrive makes both moves count the same way; anything else makes it count wrongly.
+//  3. Current: 2 full steps out in the quiet drive (forced for this) while reading how hard the driver has to push to
+//     get its current into the motor (PWM_SCALE_SUM: at the top, no current is getting through), then back in SpreadCycle
+//     while reading its fault flags. Pan, when it checks out, is the yardstick for tilt.
+//  4. The driver's error flags, polled while stepping (GSTAT: reset = it restarted; uv_cp = low voltage on its charge
+//     pump, not latched, so it is sampled; drv_err = overheat or short). Flags present before the check are reported
+//     as earlier and cleared; GSTAT is never written while its reset flag is set (configure() handles that).
+// About 1 degree of camera, away from the nearer limit, about 7 s. Only on request (System, Motor tests), only while the
+// head is still and nobody uses it. STOP, motors off, a preset, an update, the stick or OBS end it at once, and the
+// result then says it was interrupted. Every read is checked: a failed read is counted as unanswered, never as a value.
+// While it runs nothing else talks to the drivers (wireBusy): the main loop's driver checks, /diag and the motor-test
+// switches stand aside. (Builds 54 and 55 judged by the open-coil flags and by the push alone and advised looking at
+// the mechanics: they could not see a STEP, DIR, supply or driver fault.)
 String wireResult;                      // the last check, for /diag
 struct WireM {
-  bool found = false;
-  int dirSeen = -1, dirOther = -1;      // 1 yes, 0 no, -1 not read
+  bool found = false, cut = false, restartedBefore = false, restartedDuring = false;
+  int dirSeen = -1;                     // 1 yes, 0 no, -1 not read
+  const char *bridge = nullptr;         // two lines touch: which
   bool cntRead = false; int d1 = 0, d2 = 0;  // step counter changes, out and back (-512..511)
-  uint16_t mres = 0; bool regSel = true;     // microsteps the driver is set to, and whether it takes them from its settings
-  uint8_t gstat0 = 0, gstat1 = 0;
+  uint16_t res = 0; bool fromPins = false;   // step size the driver uses (1/res), and whether from its pins
+  bool gs0Read = false, gs1Read = false; uint8_t gstat0 = 0, gsDuring = 0, gstat1 = 0;
   uint8_t psRest = 0; uint16_t csRest = 0;
   float psMove = 0; uint8_t psMax = 0; int psN = 0;
   bool s2g = false, s2v = false, ot = false; uint16_t csMax = 0;
   int reads = 0, bad = 0;
   // (members, so the Arduino build's automatic declarations do not need the type before it is defined)
-  static bool rd(Axis &x, uint32_t v, WireM &m) { if (x.drv->CRCerror) { m.bad++; return false; } m.reads++; (void)v; return true; }
-  static void step(Axis &x, long to, uint32_t hz);
-  static void measure(Axis &x, Axis &other, int dirPin, WireM &m);
+  static bool rd(Axis &x, WireM &m) { if (x.drv->CRCerror) { m.bad++; return false; } m.reads++; return true; }
+  static bool step(Axis &x, long to, uint32_t hz, int sample, WireM &m);
+  static void measure(Axis &x, Axis &other, int dirPin, int otherDirPin, WireM &m);
   static String line(const Axis &x, const WireM &m, const char *verdict);
   static const char *verdict(const Axis &x, const WireM &m, const WireM *ref, const char **code);
 };
-// one slow move to 'to', waited for (3 s at most); false if someone took the stick meanwhile
-void WireM::step(Axis &x, long to, uint32_t hz) {
-  { Lock k; x.webCmd = x.viscaCmd = 0; x.v = x.a = 0;
+// One slow move to 'to' that only the check started, waited for (3 s at most). sample: 1 push (PWM_SCALE),
+// 2 fault flags (DRV_STATUS); GSTAT is sampled every other pass in all moves. False (and m.cut) if it was not the
+// check's own move from start to end: someone else moved or stopped the axis, motors went off, or the driver restarted.
+bool WireM::step(Axis &x, long to, uint32_t hz, int sample, WireM &m) {
+  { Lock k;
+    if (wireAbort || !motorsOn || x.st->isRunning() || x.going || x.webCmd != 0 || x.viscaCmd != 0) { m.cut = true; return false; }
+    x.v = x.a = 0;
     x.st->setSpeedInHz(hz); x.st->setAcceleration(8 * MICROSTEPS); x.st->setLinearAcceleration(0);
     x.st->moveTo(to); x.going = true; }
-  const uint32_t t0 = millis();
-  while (millis() - t0 < 3000) { delay(20); bool run; { Lock k; run = x.st->isRunning() && x.going; } if (!run) break; }
+  const uint32_t t0 = millis(); int pass = 0;
+  while (millis() - t0 < 3000) {
+    delay(30);
+    bool run; { Lock k; run = x.st->isRunning(); if (wireAbort || x.webCmd != 0 || x.viscaCmd != 0) break; }
+    if (!run) break;
+    if (++pass & 1) {
+      uint32_t g = x.drv->GSTAT();
+      if (rd(x, m)) { m.gsDuring |= g & 5; if (g & 1) break; }
+    } else if (sample == 1) {
+      uint32_t ps = x.drv->PWM_SCALE();
+      if (rd(x, m)) { const uint8_t sum = ps & 0xFF; m.psMove += sum; m.psN++; if (sum > m.psMax) m.psMax = sum; }
+    } else if (sample == 2) {
+      uint32_t d = x.drv->DRV_STATUS();
+      if (rd(x, m)) { m.s2g |= d & ((1UL << 2) | (1UL << 3)); m.s2v |= d & ((1UL << 4) | (1UL << 5)); m.ot |= d & (1UL << 1);
+                      const uint16_t cs = (d >> 16) & 31; if (cs > m.csMax) m.csMax = cs; }
+    }
+  }
   delay(30);
+  bool ok;
+  { Lock k;
+    ok = !x.st->isRunning() && x.st->getCurrentPosition() == to && motorsOn && !wireAbort && x.webCmd == 0 && x.viscaCmd == 0 && !(m.gsDuring & 1);
+    if (m.gsDuring & 1) {                                  // restarted while stepping: stop it and set it up again
+      x.st->forceStop(); x.v = x.a = 0; x.going = false; configure(*x.drv); m.restartedDuring = true;
+    } else if (!x.st->isRunning()) x.going = false; }
+  if (m.restartedDuring) ev("%s driver restarted during the wiring check: set up again", x.name);
+  if (!ok) m.cut = true;
+  return ok;
 }
-void WireM::measure(Axis &x, Axis &other, int dirPin, WireM &m) {
+void WireM::measure(Axis &x, Axis &other, int dirPin, int otherDirPin, WireM &m) {
   if (!x.found || !x.st) return;
   m.found = true;
   uint32_t v;
-  { Lock k;
-    v = x.drv->pwm_scale_sum(); if (rd(x, v, m)) m.psRest = v;
-    v = x.drv->cs_actual();     if (rd(x, v, m)) m.csRest = v;
-    v = x.drv->GSTAT();         if (rd(x, v, m)) m.gstat0 = v;
-    v = x.drv->CHOPCONF();      if (rd(x, v, m)) m.mres = 256 >> ((v >> 24) & 15);
-    v = x.drv->GCONF();         if (rd(x, v, m)) m.regSel = (v >> 7) & 1; }
-  // 1. DIR line, read back by the driver (IOIN bit 9); the other driver must not follow it
-  { Lock k;                                                  // holds the movement task off this axis meanwhile
-    uint32_t hi = 0, lo = 0, ohi = 0, olo = 0; bool ok = true, ook = other.found;
-    digitalWrite(dirPin, HIGH); delayMicroseconds(300);
-    hi = x.drv->IOIN(); ok &= rd(x, hi, m) && (hi >> 24) == 0x21;
-    if (ook) { ohi = other.drv->IOIN(); ook &= !other.drv->CRCerror; }
-    digitalWrite(dirPin, LOW); delayMicroseconds(300);
-    lo = x.drv->IOIN(); ok &= rd(x, lo, m) && (lo >> 24) == 0x21;
-    if (ook) { olo = other.drv->IOIN(); ook &= !other.drv->CRCerror; }
-    if (ok) m.dirSeen = ((hi >> 9) & 1) && !((lo >> 9) & 1);
-    if (ook) m.dirOther = ((ohi >> 9) & 1) && !((olo >> 9) & 1);
-  }                                                          // (the step library sets DIR again at the start of every move)
+  // 0. settings kept? (reads only: no Lock needed, nothing else uses the drivers' line while the check runs)
+  bool regSel = true; uint16_t mres = 0;
+  v = x.drv->GSTAT();    if (rd(x, m)) { m.gstat0 = v; m.gs0Read = true; }
+  v = x.drv->GCONF();    if (rd(x, m)) regSel = (v >> 7) & 1;
+  v = x.drv->CHOPCONF(); if (rd(x, m)) mres = 256 >> ((v >> 24) & 15);
+  if ((m.gs0Read && (m.gstat0 & 1)) || !regSel || (mres && mres != MICROSTEPS)) {
+    { Lock k; configure(*x.drv); }
+    m.restartedBefore = true; m.res = regSel ? mres : 0; m.fromPins = !regSel;
+    ev("%s driver had lost its settings: set up again by the wiring check", x.name);
+    return;                                                // not moved: its step size and current were not its own
+  }
+  m.res = mres;
+  if (m.gs0Read && (m.gstat0 & 2)) x.drv->GSTAT(0);         // an old driver-error flag: cleared (the reset flag is 0 here)
+  v = x.drv->pwm_scale_sum(); if (rd(x, m)) m.psRest = v;
+  v = x.drv->cs_actual();     if (rd(x, m)) m.csRest = v;
+  // 1. DIR lines, read back by both drivers (IOIN: STEP bit 7, DIR bit 9, version bits 24-31)
+  { Lock k;                                                  // keeps the movement task off both axes meanwhile
+    if (wireAbort || x.st->isRunning() || x.going || x.webCmd != 0 || x.viscaCmd != 0) { m.cut = true; return; }
+    const bool oIdle = other.found && other.st && !other.st->isRunning() && !other.going;
+    uint32_t a = 0, b = 0, oa = 0, ob = 0; bool ok = true, ook = oIdle;
+    digitalWrite(dirPin, HIGH); if (oIdle) digitalWrite(otherDirPin, LOW); delayMicroseconds(300);
+    a = x.drv->IOIN(); ok &= rd(x, m) && (a >> 24) == 0x21;
+    if (ook) { oa = other.drv->IOIN(); ook &= !other.drv->CRCerror && (oa >> 24) == 0x21; }
+    digitalWrite(dirPin, LOW); if (oIdle) digitalWrite(otherDirPin, HIGH); delayMicroseconds(300);
+    b = x.drv->IOIN(); ok &= rd(x, m) && (b >> 24) == 0x21;
+    if (ook) { ob = other.drv->IOIN(); ook &= !other.drv->CRCerror && (ob >> 24) == 0x21; }
+    if (oIdle) digitalWrite(otherDirPin, LOW);
+    auto bitOf = [](uint32_t w, int n) { return (int)((w >> n) & 1); };
+    if (ok) {
+      m.dirSeen = bitOf(a, 9) == 1 && bitOf(b, 9) == 0;
+      if (bitOf(a, 7) == 1 && bitOf(b, 7) == 0) m.bridge = "this driver's STEP follows its DIR line: STEP and DIR touch";
+    }
+    if (ok && ook) {
+      // the other driver's DIR should be 0 then 1; if it follows ours (1 then 0), the two DIR lines touch
+      if (bitOf(oa, 9) == 1 && bitOf(ob, 9) == 0) m.bridge = "the two DIR lines touch (D26 and D33, or their wires)";
+      else if (bitOf(oa, 7) != bitOf(ob, 7)) m.bridge = "the other driver's STEP follows a DIR line: a STEP and a DIR line touch";
+    }
+  }                                                          // (the step library sets DIR again at the start of a move from standstill)
   const long home = x.st->getCurrentPosition();
   const long room = 2 * (long)MICROSTEPS + 3 * (long)MICROSTEPS;
   const int dir = (x.hasHi && x.hasLo && x.hi - home < room) ? -1 : 1;
   // 2. STEP and DIR together: 24 microsteps out and back, counted by the driver itself
-  { uint32_t c0, c1, c2; bool ok = true;
-    { Lock k; c0 = x.drv->MSCNT(); ok &= rd(x, c0, m); }
-    step(x, home + dir * 24L, 100);
-    { Lock k; c1 = x.drv->MSCNT(); ok &= rd(x, c1, m); }
-    step(x, home, 100);
-    { Lock k; c2 = x.drv->MSCNT(); ok &= rd(x, c2, m); }
-    auto wrap = [](int d) { d &= 1023; return d >= 512 ? d - 1024 : d; };
-    if (ok) { m.cntRead = true; m.d1 = wrap((int)c1 - (int)c0) * dir; m.d2 = wrap((int)c2 - (int)c1) * dir; } }
-  if (x.webCmd != 0 || x.viscaCmd != 0) return;           // someone took the stick: stop checking
-  // 3. current: out in the quiet drive (push), back in SpreadCycle (fault flags)
-  for (int leg = 0; leg < 2; leg++) {
-    if (leg == 1) { Lock k; x.drv->en_spreadCycle(true); }
-    { Lock k; x.webCmd = x.viscaCmd = 0; x.v = x.a = 0;
-      x.st->setSpeedInHz(2 * MICROSTEPS); x.st->setAcceleration(8 * MICROSTEPS); x.st->setLinearAcceleration(0);
-      x.st->moveTo(leg == 0 ? home + dir * 2L * MICROSTEPS : home); x.going = true; }
-    const uint32_t t0 = millis();
-    while (millis() - t0 < 3000) {
-      delay(40);
-      bool run; { Lock k; run = x.st->isRunning() && x.going; }
-      if (!run) break;
-      if (leg == 0) {
-        uint32_t ps; { Lock k; ps = x.drv->PWM_SCALE(); if (!rd(x, ps, m)) continue; }
-        const uint8_t sum = ps & 0xFF; m.psMove += sum; m.psN++; if (sum > m.psMax) m.psMax = sum;
-        continue;
-      }
-      uint32_t d; { Lock k; d = x.drv->DRV_STATUS(); if (!rd(x, d, m)) continue; }
-      m.s2g |= d & ((1UL << 2) | (1UL << 3)); m.s2v |= d & ((1UL << 4) | (1UL << 5)); m.ot |= d & (1UL << 1);
-      const uint16_t cs = (d >> 16) & 31; if (cs > m.csMax) m.csMax = cs;
+  { long base = home; uint32_t c0 = 0, c1 = 0, c2 = 0;
+    c0 = x.drv->MSCNT(); bool ok0 = rd(x, m);
+    if (!ok0) {                                              // a few counter values give a reply that cannot be read: move 2 on
+      if (!step(x, base + dir * 2L, 100, 0, m)) return;
+      base += dir * 2L; c0 = x.drv->MSCNT(); ok0 = rd(x, m);
     }
-    if (x.webCmd != 0 || x.viscaCmd != 0) break;
+    if (!step(x, base + dir * 24L, 100, 0, m)) return;
+    c1 = x.drv->MSCNT(); const bool ok1 = rd(x, m);
+    if (!step(x, base, 100, 0, m)) return;
+    c2 = x.drv->MSCNT(); const bool ok2 = rd(x, m);
+    if (base != home && !step(x, home, 100, 0, m)) return;
+    auto wrap = [](int d) { d &= 1023; return d >= 512 ? d - 1024 : d; };
+    if (ok0 && ok1 && ok2) { m.cntRead = true; m.d1 = wrap((int)c1 - (int)c0); m.d2 = wrap((int)c2 - (int)c1); } }
+  // 3. current: out in the quiet drive (push), back in SpreadCycle (fault flags)
+  { Lock k; if (!x.st->isRunning()) x.drv->en_spreadCycle(false); }
+  if (step(x, home + dir * 2L * MICROSTEPS, 2 * MICROSTEPS, 1, m)) {
+    { Lock k; if (!x.st->isRunning()) x.drv->en_spreadCycle(true); }
+    step(x, home, 2 * MICROSTEPS, 2, m);
   }
-  { Lock k; x.drv->en_spreadCycle(testStrong || !QUIET_MODE); }
+  // the operator's drive mode back, once the axis stands (it waits up to 2 s if someone else is moving it)
+  { const uint32_t t0 = millis(); while (millis() - t0 < 2000) { bool run; { Lock k; run = x.st->isRunning(); } if (!run) break; delay(20); } }
+  { Lock k; if (!m.restartedDuring) x.drv->en_spreadCycle(testStrong || !QUIET_MODE); }
   if (m.psN) m.psMove /= m.psN;
-  // 4. the driver's error flags since the check began (then cleared, so the next check starts fresh)
-  { Lock k; v = x.drv->GSTAT(); if (rd(x, v, m)) m.gstat1 = v; x.drv->GSTAT(0b110); }
+  // 4. the error flags at the end (never written here: a set reset flag means set up again)
+  if (!m.restartedDuring) {
+    v = x.drv->GSTAT();
+    if (rd(x, m)) { m.gstat1 = v; m.gs1Read = true;
+      if (v & 1) { { Lock k; configure(*x.drv); } m.restartedDuring = true; ev("%s driver restarted during the wiring check: set up again", x.name); } }
+  }
 }
 String WireM::line(const Axis &x, const WireM &m, const char *verdict) {
-  char l[960];
+  char l[1500], res[48], cnt[120], err[200];
   if (!m.found) { snprintf(l, sizeof l, "%s: driver not answering (12 V off?)\n", x.name); return l; }
+  if (m.fromPins) snprintf(res, sizeof res, "its pin setting (not its own)");
+  else if (m.res) snprintf(res, sizeof res, "1/%u", (unsigned)m.res); else snprintf(res, sizeof res, "not read");
+  const int expect = 24 * 256 / MICROSTEPS;
+  if (m.cntRead) snprintf(cnt, sizeof cnt, "%+d out, %+d back (24 sent each way: expected %d one way and %d back)", m.d1, m.d2, expect, expect);
+  else snprintf(cnt, sizeof cnt, "not read");
+  snprintf(err, sizeof err, "before the check %s; while stepping %s%s%s; at the end %s",
+           !m.gs0Read ? "not read" : (m.gstat0 & 7) ? ((m.gstat0 & 1) ? "RESTARTED" : (m.gstat0 & 2) ? "DRIVER ERROR (cleared)" : "LOW VOLTAGE") : "none",
+           (m.gsDuring & 5) ? "" : "none", (m.gsDuring & 1) ? "RESTARTED " : "", (m.gsDuring & 4) ? "LOW VOLTAGE" : "",
+           !m.gs1Read ? "not read" : (m.gstat1 & 6) ? ((m.gstat1 & 2) ? "DRIVER ERROR" : "LOW VOLTAGE") : "none");
   snprintf(l, sizeof l,
-           "%s: %s\n  DIR seen by its driver: %s%s; steps counted by its driver: %s%+d out, %+d back (24 sent each way: expected %d one way and %d back); driver set to 1/%u steps%s; driver errors: %s%s%s\n"
+           "%s: %s\n  DIR seen by its driver: %s; lines touching: %s; steps counted by its driver: %s; step size %s\n"
+           "  driver error flags: %s\n"
            "  push needed while stepping %.0f of 255 (top %u), at rest %u; current at rest %u, up to %u of 31; shorts %d, short to supply %d, hot %d; %d reads, %d unanswered\n",
-           x.name, verdict,
-           m.dirSeen < 0 ? "not read" : m.dirSeen ? "yes" : "NO", m.dirOther == 1 ? " (the other driver sees it too: the lines touch)" : "",
-           m.cntRead ? "" : "not read, ", m.d1, m.d2, 24 * 256 / (m.mres ? m.mres : MICROSTEPS), 24 * 256 / (m.mres ? m.mres : MICROSTEPS), m.mres, m.regSel ? "" : " (taken from its pins, not its settings)",
-           (m.gstat1 & 6) == 0 ? "none" : "", (m.gstat1 & 2) ? "DRIVER ERROR (overheat or short) " : "", (m.gstat1 & 4) ? "LOW VOLTAGE on its charge pump (12 V or ground joint)" : "",
-           m.psMove, m.psMax, m.psRest, m.csRest, m.csMax, m.s2g, m.s2v, m.ot, m.reads, m.bad);
+           x.name, verdict, m.dirSeen < 0 ? "not read" : m.dirSeen ? "yes" : "NO", m.bridge ? m.bridge : "none found", cnt, res, err,
+           m.psMove, (unsigned)m.psMax, (unsigned)m.psRest, (unsigned)m.csRest, (unsigned)m.csMax, (int)m.s2g, (int)m.s2v, (int)m.ot, m.reads, m.bad);
   return l;
 }
-// What the measurements say about one axis; ref is pan's when checking tilt (nullptr for pan itself).
+// What the measurements say about one axis; ref is pan's measurement when pan checked out (nullptr otherwise).
 const char *WireM::verdict(const Axis &x, const WireM &m, const WireM *ref, const char **code) {
   const bool isTilt = &x == &tilt;
-  const int expect = 24 * 256 / (m.mres ? m.mres : MICROSTEPS);
-  static char buf[260];
+  const int expect = 24 * 256 / MICROSTEPS;
+  static char buf[640];
+  const char *stepW = isTilt ? "wire 10 (D32 to the tilt driver's STEP)" : "wire 8 (D25 to the pan driver's STEP)";
+  const char *dirW = isTilt ? "wire 11 (D33 to the tilt driver's DIR)" : "wire 9 (D26 to the pan driver's DIR)";
   if (!m.found) { *code = "no driver"; return "driver not answering (12 V off?)."; }
+  if (m.restartedBefore) { *code = "HAD RESTARTED";
+    return "THE DRIVER HAD LOST ITS SETTINGS before the check: it restarted at some point because its 12 V or ground dropped, and was running at its pin step size and its own current. It has been set up again now; run the check once more. If this keeps happening: a weak 12 V or ground joint at that driver."; }
+  if (m.restartedDuring || (m.gsDuring & 1)) { *code = "RESTARTED";
+    return "THE DRIVER RESTARTED DURING THE CHECK: its supply dropped while the motor was stepping. A weak 12 V or ground joint at that driver (or a supply too weak). It has been set up again."; }
+  if (m.cut) { *code = "interrupted"; return "not measured: the check was interrupted (stick, OBS, a preset, STOP or motors off). Run it again with nobody using the head."; }
+  if (m.bridge) { *code = "LINES TOUCH"; snprintf(buf, sizeof buf, "TWO SIGNAL LINES TOUCH: %s. Look for a solder bridge between neighbouring pins.", m.bridge); return buf; }
   if (m.dirSeen == 0) { *code = "DIR NOT ARRIVING";
-    snprintf(buf, sizeof buf, "DIR SIGNAL DOES NOT REACH THE DRIVER: check %s and its two solder joints.", isTilt ? "wire 11 (D33 to the tilt driver's DIR)" : "wire 9 (D26 to the pan driver's DIR)"); return buf; }
-  if (m.dirOther == 1) { *code = "DIR LINES TOUCH";
-    return "THE TWO DIR LINES TOUCH: look for a solder bridge between D26 and D33, or between their wires."; }
+    snprintf(buf, sizeof buf, "THE DIR SIGNAL DOES NOT REACH THE DRIVER: check %s, its two solder joints, and for a solder bridge to a neighbouring pin.", dirW); return buf; }
   if (m.cntRead && m.d1 == 0 && m.d2 == 0) { *code = "STEP NOT ARRIVING";
-    snprintf(buf, sizeof buf, "STEP PULSES DO NOT REACH THE DRIVER: check %s and its two solder joints.", isTilt ? "wire 10 (D32 to the tilt driver's STEP)" : "wire 8 (D25 to the pan driver's STEP)"); return buf; }
+    snprintf(buf, sizeof buf, "STEP PULSES DO NOT REACH THE DRIVER: check %s, its two solder joints, and for a solder bridge to a neighbouring pin.", stepW); return buf; }
   if (m.cntRead && m.d1 != 0 && m.d1 == m.d2) { *code = "DIR NOT TAKEN";
-    snprintf(buf, sizeof buf, "THE DRIVER STEPS THE SAME WAY BOTH TIMES: it does not take the DIR signal. Check %s.", isTilt ? "wire 11 (D33) and the tilt driver's DIR pin joint" : "wire 9 (D26) and the pan driver's DIR pin joint"); return buf; }
+    snprintf(buf, sizeof buf, "THE DRIVER STEPS THE SAME WAY BOTH TIMES: it does not take the DIR signal. Check %s and its joint at the driver.", dirW); return buf; }
   if (m.cntRead && !((m.d1 == expect || m.d1 == -expect) && m.d2 == -m.d1)) { *code = "STEPS IRREGULAR";
-    snprintf(buf, sizeof buf, "THE DRIVER COUNTS THE STEPS WRONGLY (%+d and %+d instead of %d one way and %d back): a loose contact on the STEP or DIR line, or interference.", m.d1, m.d2, expect, expect); return buf; }
-  if (m.mres && m.mres != MICROSTEPS) { *code = "SETTINGS LOST";
-    return "THE DRIVER IS NOT USING ITS SETTINGS (it restarted and fell back to its pin settings): a weak 12 V or ground joint at that driver."; }
+    snprintf(buf, sizeof buf, "THE DRIVER COUNTS THE STEPS WRONGLY (%+d and %+d instead of %d one way and %d back): a loose contact on %s or %s, or interference.", m.d1, m.d2, expect, expect, stepW, dirW); return buf; }
   if (m.s2g || m.s2v) { *code = "SHORT"; return "SHORT CIRCUIT on a coil: bare wires touching, or the driver damaged. Switch off the 12 V."; }
-  if (m.gstat1 & 4) { *code = "LOW VOLTAGE"; return "THE DRIVER REPORTED LOW VOLTAGE on its charge pump while stepping: a weak 12 V or ground joint at that driver."; }
-  if (m.gstat1 & 2) { *code = "DRIVER ERROR"; return "THE DRIVER SHUT ITS OUTPUTS OFF (overheat or short) while stepping."; }
-  if (!m.cntRead || m.psN < 5) { *code = "not measured"; return "not fully measured (no answer from the driver, or the stick took over). Run it again."; }
-  if (ref && ref->psN >= 5 && m.psMove >= 1.6f * ref->psMove && m.psMove >= 180) { *code = "COIL NOT CONNECTED";
-    return "CURRENT IS NOT GETTING THROUGH: its driver pushes far harder than pan's for the same current. A coil not connected or a bad contact: driver pin, socket joint, plug or wire."; }
+  if ((m.gsDuring | m.gstat1) & 4) { *code = "LOW VOLTAGE"; return "THE DRIVER SAW LOW VOLTAGE while stepping: a weak 12 V or ground joint at that driver (or a supply too weak)."; }
+  if (m.gs1Read && (m.gstat1 & 2)) { *code = "DRIVER ERROR"; return "THE DRIVER SHUT ITS OUTPUTS OFF while stepping (overheat or short)."; }
+  if (!m.cntRead) { *code = "not measured"; return "the driver's step counter could not be read. Run the check again."; }
+  if (m.psN < 5) { *code = "current not measured"; return "step and direction signals were received correctly in this test; the current could not be measured. Run the check again."; }
+  if (m.psMax >= 250) { *code = "NO CURRENT";
+    return "CURRENT IS NOT GETTING THROUGH: the driver is at full push. A coil not connected or a bad contact (driver pin, socket joint, plug or wire), or this driver's output stage: swap the two driver modules if they plug in; if the fault moves with the module, it is the driver."; }
+  if (ref && m.psMove >= 1.6f * ref->psMove && m.psMove >= 180) { *code = "COIL NOT CONNECTED";
+    return "CURRENT IS NOT GETTING THROUGH: its driver pushes far harder than pan's for the same current. A coil not connected or a bad contact (driver pin, socket joint, plug or wire), or this driver's output stage: swap the two driver modules if they plug in; if the fault moves with the module, it is the driver."; }
+  if (ref && m.psMove > 1.3f * ref->psMove + 10) { *code = "PUSHES HARDER";
+    return "step and direction signals were received correctly, but the driver pushes harder than pan's: not clearly a missing coil. Check the plug and the joints, then run the check again."; }
   *code = "signals OK";
-  return "the driver receives the step and direction signals correctly and puts current into the motor. If a motor on this socket still only shudders (even with nothing attached to it) while it turns on the other socket, the fault is in this driver's outputs or the joints from it to the motor socket: swap the two driver modules if they plug in, or reflow those four joints.";
+  snprintf(buf, sizeof buf, "step and direction signals were received correctly in this test and current gets into the motor%s. If a motor on this socket still only shudders (even with nothing attached) while it turns on the other socket: check that the four wires at this socket are in the same order as at the other one, then the driver's outputs: swap the two driver modules if they plug in, or reflow the four joints from the driver to this socket.",
+           ref ? " (push like pan's)" : isTilt ? " (not compared: pan did not check out)" : "");
+  return buf;
 }
 void wiringCheck() {
   WireM mp, mt;
-  WireM::measure(pan, tilt, PAN_DIR, mp);
-  WireM::measure(tilt, pan, TILT_DIR, mt);
+  WireM::measure(pan, tilt, PAN_DIR, TILT_DIR, mp);
+  if (mp.cut) mt.found = tilt.found, mt.cut = true;           // interrupted: tilt is not moved either
+  else WireM::measure(tilt, pan, TILT_DIR, PAN_DIR, mt);
   String out = "Wiring check (each motor stepped about 1 degree out and back, slowly; each driver reports what it received):\n";
   const char *cp, *ct;
-  out += WireM::line(pan, mp, WireM::verdict(pan, mp, nullptr, &cp));
-  out += WireM::line(tilt, mt, WireM::verdict(tilt, mt, &mp, &ct));
+  const char *vp = WireM::verdict(pan, mp, nullptr, &cp);
+  out += WireM::line(pan, mp, vp);
+  const bool panOk = strcmp(cp, "signals OK") == 0 && mp.psN >= 5 && mp.psMax < 250;
+  out += WireM::line(tilt, mt, WireM::verdict(tilt, mt, panOk ? &mp : nullptr, &ct));
   ev("wiring check: pan %s, tilt %s", cp, ct);
   uint32_t u = millis() / 1000; char h[48]; snprintf(h, sizeof h, "[at %lu:%02lu:%02lu since power-up] ", (unsigned long)(u / 3600), (unsigned long)(u / 60 % 60), (unsigned long)(u % 60));
   wireResult = String(h) + out;
@@ -558,11 +632,12 @@ void wiringCheck() {
 // Why a check cannot start now ("" it can).
 const char *wireRefusal() {
   if (!motorsOn) return "Not checked: the motors are off. Switch them on first.";
-  if (headMoving()) return "Not checked: the head is moving. Let it stand still first.";
-  if (trackingOn && obsUp) return "Not checked: tracking is on and OBS is connected, so the camera may be on air. Block tracking first (CW/CCW switch).";
+  if (headMoving() || pan.going || tilt.going) return "Not checked: the head is moving. Let it stand still first.";
+  if (pan.webCmd != 0 || tilt.webCmd != 0 || pan.viscaCmd != 0 || tilt.viscaCmd != 0) return "Not checked: someone is driving the head (stick or OBS). Let go first.";
+  if (trackingOn && (obsUp || (viscaLastMs != 0 && millis() - viscaLastMs < 3000))) return "Not checked: tracking is on and OBS is connected, so the camera may be on air. Block tracking first (CW/CCW switch).";
   return "";
 }
-// In its own task, so the page and the head's other work carry on while it steps the motors (about 5 s).
+// In its own task, so the page and the head's other work carry on while it steps the motors (about 7 s).
 void wireTask(void *) { wiringCheck(); wireBusy = false; vTaskDelete(nullptr); }
 
 // Runs 100 times a second. Eases each axis toward the speed that was asked for and never passes a limit.
@@ -1073,7 +1148,7 @@ void webSetup() {
     if (wireBusy) { web.send(200, "text/plain", "running"); return; }
     const char *no = wireRefusal();
     if (*no) { web.send(200, "text/plain", no); return; }
-    wireBusy = true;
+    wireBusy = true; wireAbort = false;
     if (xTaskCreate(wireTask, "wire", 8192, nullptr, 1, nullptr) != pdPASS) { wireBusy = false; web.send(200, "text/plain", "Not checked: the head could not start the check (memory). Try again."); return; }
     web.send(200, "text/plain", "running");
   });
@@ -1118,6 +1193,7 @@ void webSetup() {
     sendStatus();
   });
   web.on("/lim", []() {                                 // a = p|t, e = l|r|u|d (set that end here) or c (clear)
+    if (wireBusy) { sendStatus(); return; }                 // not while the wiring check moves the motors
     Axis &x = web.arg("a") == "p" ? pan : tilt; String e = web.arg("e");
     { char n[40]; snprintf(n, sizeof n, "/lim a=%s e=%s", web.arg("a").c_str(), e.c_str()); reqNote(n); }
     if (x.st) {
@@ -1139,6 +1215,7 @@ void webSetup() {
     sendStatus();
   });
   web.on("/zero", []() {                                // here becomes 0,0; limits and presets keep their real places
+    if (wireBusy) { sendStatus(); return; }                 // not while the wiring check moves the motors
     Lock *zl = new Lock();
     for (int i = 0; i < 2; i++) {
       Axis &x = *AX[i];
@@ -1350,7 +1427,7 @@ void setup() {
   if (updMode) { webSetup(); xTaskCreate(updateTask, "update", 16384, NULL, 1, NULL); return; }
   ArduinoOTA.setHostname("x70head");                     // also starts the x70head.local name
   ArduinoOTA.setPassword(devPass.c_str());
-  ArduinoOTA.onStart([]() { stopAll(); for (Axis *x : AX) if (x->st) x->st->forceStop(); otaKeep("an update starts"); });   // stand still while updating
+  ArduinoOTA.onStart([]() { wireAbort = true; stopAll(); for (Axis *x : AX) if (x->st) x->st->forceStop(); otaKeep("an update starts"); });   // stand still while updating
   Update.onProgress([](size_t done, size_t) { if (done == 0) otaKeep("an update starts"); });   // a .bin uploaded on /update
   ArduinoOTA.begin();
   webSetup();

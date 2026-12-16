@@ -446,7 +446,7 @@ function evSel(i){var r=document.createRange();r.selectNodeContents($(i||'evt'))
 $('evd').ontoggle=function(){if(this.open)evLoad()};$('dgd').ontoggle=function(){if(this.open)dgLoad()};
 $('stop').onclick=function(){if(AU)wzAuto();X=Y=0;var c=new AbortController(),t=setTimeout(function(){c.abort()},3000);
 fetch('/stop',{signal:c.signal}).then(function(r){return r.json()}).then(show).catch(function(){offline()}).then(function(){clearTimeout(t)})};
-function wireGo(){var b=$('wrb'),o=$('wrt'),n=0;b.disabled=true;o.hidden=false;o.textContent='Checking, about 5 seconds…';
+function wireGo(){var b=$('wrb'),o=$('wrt'),n=0;b.disabled=true;o.hidden=false;o.textContent='Checking, about 7 seconds…';
 function ask(u){var c=new AbortController(),t=setTimeout(function(){c.abort()},4000);return fetch(u,{signal:c.signal}).then(function(r){return r.text()}).finally(function(){clearTimeout(t)})}
 function poll(){ask('/wire?r=1').then(function(x){if(x=='running'&&++n<30){setTimeout(poll,700);return}o.textContent=x=='running'?'No result after 20 s. Try again.':x;b.disabled=false}).catch(function(){if(++n<30)setTimeout(poll,700);else{o.textContent='No answer from the head.';b.disabled=false}})}
 ask('/wire').then(function(x){if(x=='running')setTimeout(poll,700);else{o.textContent=x;b.disabled=false}}).catch(function(){o.textContent='No answer from the head.';b.disabled=false})}
