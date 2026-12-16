@@ -173,7 +173,7 @@ nav a svg{display:block;margin:0 auto 2px;width:22px;height:22px;fill:none;strok
 <button class="sw" id="mtst" role="switch" style="margin-top:12px"><span><b>Strong drive</b><small>Normal: quiet drive. On: the motor is held to its position more exactly, with a faint hiss.</small></span><span class="tg"></span></button>
 <p id="mtm" style="font-size:13px;color:var(--ac);margin:12px 0 0" hidden></p>
 <div class="row" style="margin-top:16px"><button id="wrb" onclick="wireGo()">Check the wiring</button></div>
-<p style="font-size:13px;color:var(--dm);margin:8px 0 0">Asks each motor's driver whether current gets through both coils of its motor. Each motor turns about 1&deg; and back, slowly. Block tracking first.</p>
+<p style="font-size:13px;color:var(--dm);margin:8px 0 0">Asks each driver what it receives from this board (its step and direction signals) and whether current gets into its motor. Each motor turns about 1&deg; and back, slowly. Block tracking first.</p>
 <pre id="wrt" hidden></pre></details></div>
 <div class="c"><button class="sw" id="mo" role="switch"><span><b>Motors powered</b><small>Off lets you move the camera by hand. It may sag.</small></span><span class="tg"></span></button></div>
 </section>
