@@ -59,12 +59,15 @@ const char *DEFAULT_PASS = "x70head123";   // device password until you change i
 // later, the head notes it and restarts on that board.
 //  hand-wired (soldering map v3): EN 27 (HIGH = motors off, 10k pull-up), pan STEP 25 / DIR 26, tilt STEP 32 / DIR 33,
 //                                 drivers' line RX 16 / TX 17, pan address 0, tilt 1
-//  FYSETC E4: EN 25 (shared by its four drivers), pan = X socket (STEP 27 / DIR 26, address 1), tilt = Y socket
-//             (STEP 33 / DIR 32, address 3), drivers' line RX 21 / TX 22. Same sense resistors (0.11 ohm). Its Z and E
-//             drivers, heater and fan outputs (GPIO 2, 4, 13, 12, 14, 16, 17) are never driven.
+//  FYSETC E4: EN 25 (shared by its four drivers), pan = Z socket (STEP 14 / DIR 12, address 0), tilt = Y socket
+//             (STEP 33 / DIR 32, address 3), drivers' line RX 21 / TX 22. Same sense resistors (0.11 ohm).
+//             Pan moved from X to Z in build 62: on 16 Dec the first E4's X driver failed the wiring check with both
+//             motors (a short with one, no current with the other) while both worked on Y. Its X and E drivers are
+//             switched off over the line (outputs off, kept off); heater and fan outputs (GPIO 2, 4, 13) are never driven.
+//             (Pin map checked against Marlin's pins_ESPA_common.h / pins_FYSETC_E4.h.)
 struct BoardPins { const char *name; uint8_t id; int en, panStep, panDir, tiltStep, tiltDir, rx, tx; uint8_t panAddr, tiltAddr; };
 const BoardPins BOARD_V3 = {"hand-wired board", 1, 27, 25, 26, 32, 33, 16, 17, 0, 1};
-const BoardPins BOARD_E4 = {"FYSETC E4", 2, 25, 27, 26, 33, 32, 21, 22, 1, 3};
+const BoardPins BOARD_E4 = {"FYSETC E4", 2, 25, 14, 12, 33, 32, 21, 22, 0, 3};
 const BoardPins *board = &BOARD_V3;
 #define isE4() (board == &BOARD_E4)   // (a macro: a function here would come before the types the build declares)
 int EN_PIN = 27, TILT_STEP = 32, TILT_DIR = 33, PAN_STEP = 25, PAN_DIR = 26;   // the board's, set at start-up
@@ -87,7 +90,8 @@ const uint32_t V2_DEADMAN_MS = 600;     // the same for protocol 2, which sends 
 const uint32_t FINE_DEADMAN_MS = 1500;  // the same for exact speeds (06 7E): repeated every 0.4 s, or after a reply wait of up to 0.7 s
 
 TMC2209Stepper drvPanV3(&Serial2, R_SENSE, 0), drvTiltV3(&Serial2, R_SENSE, 1);   // hand-wired board
-TMC2209Stepper drvPanE4(&Serial2, R_SENSE, 1), drvTiltE4(&Serial2, R_SENSE, 3);   // FYSETC E4: X and Y
+TMC2209Stepper drvPanE4(&Serial2, R_SENSE, 0), drvTiltE4(&Serial2, R_SENSE, 3);   // FYSETC E4: Z and Y
+TMC2209Stepper drvOffE4X(&Serial2, R_SENSE, 1), drvOffE4E(&Serial2, R_SENSE, 2);   // FYSETC E4: X and E, kept switched off
 FastAccelStepperEngine engine;
 WebServer  web(80);
 HTTPUpdateServer webUpdater;
@@ -391,8 +395,15 @@ bool boardAnswers(const BoardPins &b) {
   for (int i = 0; i < 2 && !ok; i++) { ok = p.version() == 0x21 || t.version() == 0x21; if (!ok) delay(20); }
   return ok;
 }
+// The E4's unused drivers (X and E) are switched off over the line: outputs off (TOFF 0). A driver comes back on by
+// itself after its 12 V drops, so this is repeated every 10 seconds while the head is still.
+void e4UnusedOff() {
+  if (!isE4()) return;
+  for (TMC2209Stepper *d : {&drvOffE4X, &drvOffE4E}) if (d->version() == 0x21) d->toff(0);
+}
 void driverWatch() {
   if (wireBusy) return;
+  { static uint32_t lastOff = 0; if (millis() - lastOff > 10000UL) { lastOff = millis(); e4UnusedOff(); } }
   // Neither driver answers for 10 s: is this the other board (first start without 12 V, then the 12 V came on)?
   { static uint32_t silentSince = 0, lastProbe = 0; const uint32_t now = millis();
     if (pan.found || tilt.found) silentSince = 0;
@@ -655,9 +666,9 @@ const char *WireM::verdict(const Axis &x, const WireM &m, const WireM *ref, cons
   const bool isTilt = &x == &tilt;
   const int expect = 24 * 256 / MICROSTEPS;
   static char buf[640];
-  const char *stepW = isE4() ? (isTilt ? "the E4's Y driver STEP (GPIO 33, on the board itself)" : "the E4's X driver STEP (GPIO 27, on the board itself)")
+  const char *stepW = isE4() ? (isTilt ? "the E4's Y driver STEP (GPIO 33, on the board itself)" : "the E4's Z driver STEP (GPIO 14, on the board itself)")
                               : isTilt ? "wire 10 (D32 to the tilt driver's STEP)" : "wire 8 (D25 to the pan driver's STEP)";
-  const char *dirW = isE4() ? (isTilt ? "the E4's Y driver DIR (GPIO 32, on the board itself)" : "the E4's X driver DIR (GPIO 26, on the board itself)")
+  const char *dirW = isE4() ? (isTilt ? "the E4's Y driver DIR (GPIO 32, on the board itself)" : "the E4's Z driver DIR (GPIO 12, on the board itself)")
                             : isTilt ? "wire 11 (D33 to the tilt driver's DIR)" : "wire 9 (D26 to the pan driver's DIR)";
   if (!m.found) { *code = "no driver"; return "driver not answering (12 V off?)."; }
   if (m.restartedBefore) { *code = "HAD RESTARTED";
@@ -674,15 +685,18 @@ const char *WireM::verdict(const Axis &x, const WireM &m, const WireM *ref, cons
     snprintf(buf, sizeof buf, "THE DRIVER STEPS THE SAME WAY BOTH TIMES: it does not take the DIR signal. Check %s and its joint at the driver.", dirW); return buf; }
   if (m.cntRead && !((m.d1 == expect || m.d1 == -expect) && m.d2 == -m.d1)) { *code = "STEPS IRREGULAR";
     snprintf(buf, sizeof buf, "THE DRIVER COUNTS THE STEPS WRONGLY (%+d and %+d instead of %d one way and %d back): a loose contact on %s or %s, or interference.", m.d1, m.d2, expect, expect, stepW, dirW); return buf; }
-  if (m.s2g || m.s2v) { *code = "SHORT"; return "SHORT CIRCUIT on a coil: bare wires touching, or the driver damaged. Switch off the 12 V."; }
+  const char *swapAdv = isE4() ? "with the 12 V off, swap the two motors' plugs between the sockets and check again: if the fault stays on this socket, it is the board's driver"
+                               : "swap the two driver modules if they plug in; if the fault moves with the module, it is the driver";
+  if (m.s2g || m.s2v) { *code = "SHORT";
+    snprintf(buf, sizeof buf, "SHORT CIRCUIT on a coil: bare wires touching, or the driver damaged. Switch off the 12 V. Then %s.", swapAdv); return buf; }
   if ((m.gsDuring | m.gstat1) & 4) { *code = "LOW VOLTAGE"; return "THE DRIVER SAW LOW VOLTAGE while stepping: a weak 12 V or ground joint at that driver (or a supply too weak)."; }
   if (m.gs1Read && (m.gstat1 & 2)) { *code = "DRIVER ERROR"; return "THE DRIVER SHUT ITS OUTPUTS OFF while stepping (overheat or short)."; }
   if (!m.cntRead) { *code = "not measured"; return "the driver's step counter could not be read. Run the check again."; }
   if (m.psN < 5) { *code = "current not measured"; return "step and direction signals were received correctly in this test; the current could not be measured. Run the check again."; }
   if (m.psMax >= 250) { *code = "NO CURRENT";
-    return "CURRENT IS NOT GETTING THROUGH: the driver is at full push. A coil not connected or a bad contact (driver pin, socket joint, plug or wire), or this driver's output stage: swap the two driver modules if they plug in; if the fault moves with the module, it is the driver."; }
+    snprintf(buf, sizeof buf, "CURRENT IS NOT GETTING THROUGH: the driver is at full push. A coil not connected or a bad contact (driver pin, socket joint, plug or wire), or this driver's output stage: %s.", swapAdv); return buf; }
   if (ref && m.psMove >= 1.6f * ref->psMove && m.psMove >= 180) { *code = "COIL NOT CONNECTED";
-    return "CURRENT IS NOT GETTING THROUGH: its driver pushes far harder than pan's for the same current. A coil not connected or a bad contact (driver pin, socket joint, plug or wire), or this driver's output stage: swap the two driver modules if they plug in; if the fault moves with the module, it is the driver."; }
+    snprintf(buf, sizeof buf, "CURRENT IS NOT GETTING THROUGH: its driver pushes far harder than pan's for the same current. A coil not connected or a bad contact (driver pin, socket joint, plug or wire), or this driver's output stage: %s.", swapAdv); return buf; }
   if (ref && m.psMove > 1.3f * ref->psMove + 10) { *code = "PUSHES HARDER";
     return "step and direction signals were received correctly, but the driver pushes harder than pan's: not clearly a missing coil. Check the plug and the joints, then run the check again."; }
   *code = "signals OK";
@@ -1481,9 +1495,10 @@ void setup() {
     if ((e4 || v3) && kept != board->id) prefs.putUChar("board", board->id);
     EN_PIN = board->en; PAN_STEP = board->panStep; PAN_DIR = board->panDir; TILT_STEP = board->tiltStep; TILT_DIR = board->tiltDir;
     pan.drv = isE4() ? &drvPanE4 : &drvPanV3; tilt.drv = isE4() ? &drvTiltE4 : &drvTiltV3;
-    digitalWrite(PAN_STEP, LOW);                                // the other of 25/27 is this board's pan STEP
+    pinMode(PAN_STEP, OUTPUT); digitalWrite(PAN_STEP, LOW);      // (25 on the hand-wired board was held high above)
     Serial2.end(); Serial2.begin(115200, SERIAL_8N1, board->rx, board->tx); delay(20);
-    ev("board: %s (%s)", board->name, (e4 || v3) ? "its drivers answered" : kept ? "remembered; drivers not answering yet" : "assumed; drivers not answering yet");
+    ev("board: %s%s (%s)", board->name, isE4() ? ", pan in Z, tilt in Y" : "", (e4 || v3) ? "its drivers answered" : kept ? "remembered; drivers not answering yet" : "assumed; drivers not answering yet");
+    e4UnusedOff();
     Serial.printf("Board: %s\n", board->name);
   }
   otaStart();
