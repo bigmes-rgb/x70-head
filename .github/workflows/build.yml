@@ -55,7 +55,8 @@ jobs:
         run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --warnings default --output-dir out/head x70_head
       - name: Check the build number is stamped in the head's image
         # (each half of the head's flash is named by this number at start-up; see slotBuild in x70_head.ino)
-        run: python3 -c "import struct,sys; m,n=struct.unpack_from('<Ii',open('out/head/x70_head.ino.bin','rb').read(),0x120); sys.exit(0 if (m,n)==(0x58373048,${{ github.run_number }}) else 'build stamp missing at 0x120: %x %d' % (m,n))"
+        run: |
+          python3 -c "import struct,sys; m,n=struct.unpack_from('<Ii',open('out/head/x70_head.ino.bin','rb').read(),0x120); sys.exit(0 if (m,n)==(0x58373048,${{ github.run_number }}) else 'build stamp missing at 0x120 - %x %d' % (m,n))"
       - name: Compile joystick box
         run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --warnings default --output-dir out/joy x70_joystick
       - name: Collect files
