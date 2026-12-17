@@ -349,11 +349,22 @@ void otaStart() {
 // it is left as it is and said, so a half that will not start can never keep it restarting.
 RTC_NOINIT_ATTR uint32_t slotRetry;               // kept through a restart by the firmware, random after a power-up
 const uint32_t SLOT_RETRY = 0x5107A11Du;
-String slotInfo(const esp_partition_t *p) {       // "app1 Dec 17 02:29 kept"
+// Each build's number at a fixed place in its half of the flash: ESP-IDF's custom app description section, which the
+// linker puts right after the app description (image header 24 + first segment header 8 + esp_app_desc_t 256 = 0x120).
+// The app description's own date, time and version are those of Espressif's precompiled core: the same for every build.
+struct X70Stamp { uint32_t magic; int32_t build; };
+extern "C" const X70Stamp x70_stamp __attribute__((used, section(".rodata_custom_desc"))) = {0x58373048u, FW_BUILD};
+int slotBuild(const esp_partition_t *p) {         // the build a half holds; -1: not known (a build from before this stamp)
+  X70Stamp st; const size_t at = 24 + 8 + sizeof(esp_app_desc_t);
+  if (esp_partition_read(p, at, &st, sizeof st) != ESP_OK || st.magic != *(const volatile uint32_t *)&x70_stamp.magic) return -1;
+  return st.build;
+}
+String slotInfo(const esp_partition_t *p) {       // "app1 build 63 kept"
   if (!p) return "none";
   esp_app_desc_t d; esp_ota_img_states_t st; String s = p->label;
   if (esp_ota_get_partition_description(p, &d) != ESP_OK) return s + " empty";
-  s += ' '; s += String(d.date).substring(0, 6); s += ' '; s += String(d.time).substring(0, 5); s += ' ';
+  const int b = slotBuild(p);
+  s += b >= 0 ? " build " + String(b) + " " : String(" older build ");
   if (esp_ota_get_state_partition(p, &st) != ESP_OK) return s + "as installed";
   return s + (st == ESP_OTA_IMG_VALID ? "kept" : st == ESP_OTA_IMG_PENDING_VERIFY ? "on trial" : st == ESP_OTA_IMG_NEW ? "new" :
               st == ESP_OTA_IMG_INVALID || st == ESP_OTA_IMG_ABORTED ? "undone" : "as installed");
@@ -803,7 +814,24 @@ void motionTick(float dt) {
       if (tBlockedSince[ai] == 0) tBlockedSince[ai] = now | 1;
       else if (tBlockedSince[ai] != 2 && now - tBlockedSince[ai] > 1000) { tBlockedSince[ai] = 2; ev("%s %s REFUSED: %s pos %ld lo %ld%c hi %ld%c", x.name, tWant[ai] > 0 ? "+" : "-", why == WHY_MOTORS_OFF ? "motors off" : why == WHY_LIMIT_HI ? "motor hi limit" : "motor lo limit", pos, x.lo, x.hasLo ? '*' : ' ', x.hi, x.hasHi ? '*' : ' '); }
     } else tBlockedSince[ai] = 0;
-    if (s < 1.0f) {
+    // FastAccelStepper plans each step at the speed it has when the step is queued, and a planned step cannot be
+    // shortened. Started at a crawl (the first ticks of a soft start ask for 1 to 16 steps/s), the motor made one step
+    // and then stood for up to 0.9 s while the plan's speed climbed, lagged behind the plan for the rest of the move,
+    // and when the stick was let go sped up to catch up before braking hard: the delay at the start of a move and the
+    // back-and-forth at its end (17 Dec, on the E4's pan; shown on FastAccelStepper 2.0.1's own ramp code). So the motor
+    // starts once the plan asks for a full step a second (a creep slower than that starts at its own speed at once),
+    // and after the stick is let go it stops outright below a full step a second instead of crawling to a stop.
+    const float V_START = (float)MICROSTEPS;                                  // one full step a second
+    if (!x.st->isRunning() && target != 0 && fabsf(target) < V_START && x.v * target >= 0 && fabsf(x.v) < fabsf(target)) {
+      x.v = target; x.a = 0; s = fabsf(x.v);                                 // a gentle creep starts at its own speed (too slow to jolt)
+    }
+    const bool creep = target != 0 && fabsf(target) < V_START && x.v * target > 0 && fabsf(x.v) >= 0.999f * fabsf(target);
+    if (!x.st->isRunning() && s >= 1.0f && s < V_START && !creep) {
+      if (target == 0) { x.v = x.a = 0; }                                    // nothing asked any more: stay at rest
+    } else if (target == 0 && s < V_START) {
+      x.v = x.a = 0;
+      if (x.st->isRunning()) { x.st->setAcceleration((int32_t)brake); x.st->applySpeedAcceleration(); x.st->stopMove(); }
+    } else if (s < 1.0f) {
       if (target == 0) { x.v = x.a = 0; }
       if (x.st->isRunning()) { x.st->setAcceleration((int32_t)brake); x.st->applySpeedAcceleration(); x.st->stopMove(); }
     } else {
