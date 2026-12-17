@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Slim enclosure for the FYSETC E4 on the X70 head, with nothing to buy but the 5.5 x 2.1 mm barrel jack.
 
-- On the arm: the box's flat back sits on the front of the head's flat arm. A bar goes behind the arm at each end of
-  the box, and printed knob screws pass beside the arm's edges into threads in the box. Nothing slides along the arm,
-  and nothing needs measuring: any arm up to 40 mm wide and 14 mm thick fits.
+- On the arm: the box's flat back sits on the front of the head's flat arm. Four printed cams under the box, beside
+  the arm's two side edges and within the arm's thickness, press on those edges. Each turns on a shaft through the floor
+  with its knob inside the box; the cams are self-locking spirals. Nothing goes behind the arm (the camera's tilt arm
+  swings there), nothing slides along it, and nothing needs measuring: arms 28 to 40 mm wide and 4 mm or more thick fit.
 - Motor wires: each motor's four thin wires drop from above into an S-shaped slot in the bottom wall, stacked in one
   column. The lid closes the slot and the S bends grip the wires, so nothing sticks out of the box.
 - Board on printed push-rivets, snap-on lid, USB-B access on the side, vents over the drivers.
@@ -64,15 +65,18 @@ SMA = (BY + 32.4, 18.0)
 # printed threads: a round single-start thread made by twisting an off-centre circle (prints well upright in PETG)
 PITCH, TDEPTH, TCLEAR = 2.0, 1.0, 0.35
 # lid snap tabs: (wall, position along it)
-TABS = [('back', 25.0), ('back', 76.0), ('front', 88.0), ('left', 80.0), ('right', 70.0)]
+TABS = [('back', 47.0), ('back', 91.0), ('front', 88.0), ('left', 80.0), ('right', 70.0)]
 TAB_W, TAB_T, TAB_Z0, WIN_Z = 9.0, 1.4, 14.0, (15.0, 17.6)
-# clamp: a bar behind the arm at each end of the box, two knob screws per bar, passing beside the arm's edges
-SCREW_DX = 25.0                                    # screws at CX -/+ 25: 41 mm between them, so arms up to 40 mm wide fit
-SCREW_Y = (6.5, ID - 6.0)                          # bottom bay (beside the wire slots) and top bay
-TR = 4.5                                           # screw thread: 9 mm, 2 mm pitch
-BOSS_R, BOSS_H = 6.6, (12.0, 10.0)                 # threaded bosses inside the box (bottom, top)
-BAR_L, BAR_W, BAR_T = 66.0, 14.0, 7.0
-KNOB_R, KNOB_H, SHANK = 9.5, 7.0, 24.0             # 24 mm shank: 6 to 10 mm of thread in the box for arms 4 to 11 mm thick
+# arm grip: four spiral cams beside the arm's side edges, in the arm's own thickness; knobs inside the box
+CAM_DX = 25.0                                      # cam axes at CX -/+ 25
+CAM_Y = (7.5, ID - 7.0)                            # bottom bay (beside the wire slots) and top bay
+CAM_R0, CAM_R1 = 5.0, 11.0                         # spiral radius: arms 2*(25-11) = 28 to 2*(25-5) = 40 mm wide
+CAM_K = math.tan(math.radians(8.0))                # 8 degree pressure angle: self-locking (PETG on aluminium, mu ~0.3)
+CAM_SPAN = math.log(CAM_R1 / CAM_R0) / CAM_K       # radians of spiral (about 321 degrees)
+CAM_T = 4.0                                        # cam thickness: stays inside a 4 mm or thicker arm, never behind it
+SHAFT_R, SHAFT_FLAT = 3.0, 2.4                     # D-shaft (flat at 2.4 mm from the axis)
+BOSS_R, BOSS_H = 6.6, 10.0                         # shaft bearings inside the box
+KNOB_R, KNOB_H, KNOB_BORE = 6.5, 8.0, 6.0
 # motor wire slots: S-shaped, in the bottom wall, open at the top, closed by the lid
 ENTRY_X = (42.0, 59.0)                             # pan (X socket), tilt (Y socket)
 CH_W, CH_Z0 = 1.9, 23.6                            # slot width (wires up to 1.7 mm), slot floor
@@ -101,8 +105,15 @@ def s_slot(xe, w, z0, z1):
     cs = segs[0]
     for s in segs[1:]: cs = cs + s
     return cs.translate((xe, 0)).extrude(z1 - z0).translate((0, 0, z0))
-def screws():
-    return [(CX + sx, sy, i) for i, sy in enumerate(SCREW_Y) for sx in (-SCREW_DX, SCREW_DX)]
+def cams():
+    """(x, y, side): side -1 is left of the arm (presses toward +x), +1 right (presses toward -x)."""
+    return [(CX + side * CAM_DX, cy, side) for cy in CAM_Y for side in (-1, 1)]
+def cam_turn(side, reach):
+    """Rotation (degrees, about +z) that puts the spiral's radius `reach` toward the arm. Clockwise seen from the lid
+    (negative) presses harder."""
+    phi = math.log(max(CAM_R0, min(CAM_R1, reach)) / CAM_R0) / CAM_K
+    toward = 0.0 if side < 0 else math.pi
+    return math.degrees(toward - phi)
 
 # ---------------- printed parts ----------------
 def base(sma=False):
@@ -116,12 +127,10 @@ def base(sma=False):
         x0, x1, zb = xe + BLOCK_X[0], xe + BLOCK_X[1], CH_Z0 - 2.4
         pts = [(x, y, z) for x in (x0, x1) for (y, z) in ((-0.1, H_IN), (BLOCK_D, H_IN), (BLOCK_D, zb), (-0.1, zb - BLOCK_D - 0.1))]
         b = b + M.hull_points(np.array(pts, float))
-    for (x, y, i) in screws():                      # threaded bosses for the clamp screws, threads through the floor
-        b = b + cyl(x, y, 0, BOSS_H[i], BOSS_R)
-    b = b ^ rrect(-T_WALL, -T_WALL, IW + T_WALL, ID + T_WALL, R_OUT, 0, H_IN)   # bosses merge into the walls, never through
-    for (x, y, i) in screws():
-        b = b - thread(TR + TCLEAR, BOSS_H[i] + 0.4, -0.2).translate((x, y, 0))
-        b = b - M.cylinder(1.0, TR + 0.9, TR - 0.1, 64).translate((x, y, -0.01))          # lead-in
+    for (x, y, s) in cams():                        # bearings for the cam shafts
+        b = b + cyl(x, y, 0, BOSS_H, BOSS_R)
+    for (x, y, s) in cams():
+        b = b - cyl(x, y, -1, BOSS_H + 2, SHAFT_R + 0.25)
     for xe in ENTRY_X:
         b = b - s_slot(xe, CH_W, CH_Z0, H_IN + 1)
     b = b - cyl_y(JACK_X, -T_WALL - 1, Z_FRONT, T_WALL + 2, JACK_HOLE_R)            # barrel jack: 12.3 mm hole
@@ -161,23 +170,31 @@ def lid():
         l = l + t
     return l
 
-def clamp_bar():
-    """Goes behind the arm. Local frame: centred, z = 0 is the face against the arm's back."""
-    b = rrect(-BAR_L / 2, -BAR_W / 2, BAR_L / 2, BAR_W / 2, 4.0, -BAR_T, BAR_T)
-    for sx in (-SCREW_DX, SCREW_DX):
-        b = b - cyl(sx, 0, -BAR_T - 1, BAR_T + 2, TR + 0.6)
-    return b
+def d_profile(r, flat):
+    return CS.circle(r, 48) ^ CS.square((2 * r + 2, r + flat + 1)).translate((-r - 1, -r - 1))
 
-def knob_screw():
-    """Knurled knob with a 9 mm x 2 mm thread. Local frame: knob from z = 0 to KNOB_H, thread above it."""
-    head = cyl(0, 0, 0, KNOB_H, KNOB_R)
-    for k in range(18):
-        a = k * 2 * math.pi / 18
-        head = head - cyl((KNOB_R + 0.55) * math.cos(a), (KNOB_R + 0.55) * math.sin(a), -1, KNOB_H + 2, 1.25, seg=12)
-    head = head - (cyl(0, 0, -1, 1.6, KNOB_R + 2) - M.cylinder(1.0, KNOB_R - 1.0, KNOB_R, 64).translate((0, 0, -0.01)) - cyl(0, 0, 0.99, 1, KNOB_R + 2))
-    shank = thread(TR, SHANK, KNOB_H)
-    tip = cyl(0, 0, KNOB_H - 0.1, SHANK - 1.0, TR + 1) + M.cylinder(1.0, TR + 1, TR - 1.2, 64).translate((0, 0, KNOB_H + SHANK - 1.1))
-    return head + (shank ^ tip) + cyl(0, 0, KNOB_H - 0.5, 1.0, TR)
+def cam():
+    """Spiral cam with its D-shaft, one piece. Local frame: cam from z = -CAM_T to 0 (beside the arm, under the floor),
+    shaft up through the floor and bearing into the knob. Radius grows counter-clockwise, so turning it clockwise (seen
+    from the lid) presses harder."""
+    n = 160
+    pts = [(CAM_R0 * math.exp(CAM_K * CAM_SPAN * i / n) * math.cos(CAM_SPAN * i / n),
+            CAM_R0 * math.exp(CAM_K * CAM_SPAN * i / n) * math.sin(CAM_SPAN * i / n)) for i in range(n + 1)]
+    c = poly(pts).extrude(CAM_T).translate((0, 0, -CAM_T))
+    shaft = d_profile(SHAFT_R, SHAFT_FLAT).extrude(BOSS_H + KNOB_BORE - 0.2).translate((0, 0, -0.01))
+    return c + shaft
+
+def knob():
+    """Fluted knob pressed onto the D-shaft. Local frame: from z = 0 (resting on the bearing) to KNOB_H, bore from below."""
+    k = cyl(0, 0, 0, KNOB_H, KNOB_R)
+    for i in range(10):
+        a = i * 2 * math.pi / 10
+        k = k - cyl((KNOB_R + 0.5) * math.cos(a), (KNOB_R + 0.5) * math.sin(a), -1, KNOB_H + 2, 1.1, seg=12)
+    k = k - (d_profile(SHAFT_R + 0.02, SHAFT_FLAT - 0.05).extrude(KNOB_BORE + 0.01).translate((0, 0, -0.01)))
+    k = k - box(-0.7, -KNOB_R - 1, KNOB_H - 1.6, 0.7, KNOB_R + 1, KNOB_H + 1)   # slot: a coin or screwdriver turns it too
+    # (the cam's lowest radius is at local +x; the dot sits there, the slot across it)
+    k = k - cyl(KNOB_R - 1.6, 0, KNOB_H - 0.6, 1, 0.9)                            # dot: points where the cam is lowest
+    return k
 
 def jack_reducer():
     """For a jack with an 8 mm thread: sits in the 12.3 mm hole, flange outside under the jack's own flange.
@@ -337,17 +354,11 @@ def to_tm(man):
     mesh = man.to_mesh()
     return trimesh.Trimesh(vertices=np.asarray(mesh.vert_properties)[:, :3], faces=np.asarray(mesh.tri_verts), process=False)
 
-def screw_pose(sy_index):
-    """Where a knob screw sits with its knob against the bar, and the turn that lines its thread up with the boss's."""
-    z_off = -AT - BAR_T - KNOB_H
-    phase = (360.0 * (z_off + KNOB_H + 0.2) / PITCH) % 360.0
-    return z_off, phase
-
 if __name__ == '__main__':
-    # print orientations: base floor down; lid outside face down; bar flat; screw knob down; rivet on a flat
+    # print orientations: base floor down; lid outside face down; cam flat, shaft up; knob top down; rivet on a flat
     stl = {'base_pcb_antenna.stl': base(False), 'base_sma_antenna.stl': base(True),
-           'lid.stl': lid().rotate((180, 0, 0)), 'clamp_bar.stl': clamp_bar().translate((0, 0, BAR_T)),
-           'knob_screw.stl': knob_screw(), 'jack_reducer.stl': jack_reducer(), 'pcb_rivet.stl': pcb_rivet().rotate((90, 0, 0))}
+           'lid.stl': lid().rotate((180, 0, 0)), 'cam.stl': cam().translate((0, 0, CAM_T)),
+           'knob.stl': knob().rotate((180, 0, 0)).translate((0, 0, KNOB_H)), 'jack_reducer.stl': jack_reducer(), 'pcb_rivet.stl': pcb_rivet().rotate((90, 0, 0))}
     for n, m in stl.items():
         t = to_tm(m); t.export(os.path.join(A.out, n))
         print(n, 'watertight' if t.is_watertight else 'NOT WATERTIGHT', [round(float(v), 1) for v in t.extents])
@@ -378,11 +389,10 @@ if __name__ == '__main__':
     for name, m, col in board_parts():
         metal = 0.85 if col in ('#c7cbd1', '#b9bdc4', '#c9ccd2', '#d4d7dc') else 0.0
         put('board_' + name, m.translate((BX, BY, Z_BOARD)), col, metal=metal, rough=0.4 if metal else 0.6)
-    for i, sy in enumerate(SCREW_Y):
-        put(f'bar{i}', clamp_bar(), ACC, rough=0.6, at=(CX, sy, -AT))
-    z_off, phase = screw_pose(0)
-    for j, (x, y, i) in enumerate(screws()):
-        put(f'screw{j}', knob_screw().rotate((0, 0, phase)), ACC, rough=0.55, at=(x, y, z_off))
+    for j, (x, y, side) in enumerate(cams()):        # cams turned to press a picture arm of width AW
+        t = cam_turn(side, CX + CAM_DX - (CX + AW / 2) - 0.05)
+        put(f'cam{j}', cam().rotate((0, 0, t)), ACC, rough=0.55, at=(x, y, 0))
+        put(f'knob{j}', knob().rotate((0, 0, t)), ACC, rough=0.55, at=(x, y, BOSS_H + 0.2))
     jo, jb = jack()
     put('jacknut', jo, '#b4b8bf', metal=0.9, rough=0.3)
     put('jackbody', jb, '#141414', rough=0.5)
@@ -396,6 +406,7 @@ if __name__ == '__main__':
     scene.export(os.path.join(A.out, 'e4_box.glb'))
     info = {'outer': [round(IW + 2 * T_WALL, 1), round(ID + 2 * T_WALL, 1), round(H_IN + T_LID, 1)], 'arm': [AW, AT],
             'entry_x': ENTRY_X, 'jack_x': JACK_X, 'z_front': Z_FRONT, 'cx': CX, 'id': ID, 'iw': IW, 'h_in': H_IN,
-            'screws': [(round(x, 1), round(y, 1)) for x, y, _ in screws()], 'screw_z': z_off, 'bar_z': -AT}
+            'cams': [(round(x, 1), round(y, 1)) for x, y, _ in cams()],
+            'cam_open_turn_rad': round(math.log((CAM_DX - AW / 2 - 0.05) / (CAM_R0 * 1.01)) / CAM_K, 3)}
     json.dump(info, open(os.path.join(A.out, 'e4_box_info.json'), 'w'))
     print(json.dumps(info))
