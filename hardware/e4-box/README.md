@@ -19,6 +19,8 @@ Outer size 105.4 × 103.9 × 32 mm. Board geometry comes from FYSETC's E4 V1.0 d
 
 ## Printing (PETG, 4 walls, 25 % infill)
 
+`e4_box_plate.3mf` has every part below on one 220 × 210 mm plate, already in print orientation and in the quantities to print (with the built-in-antenna base and the jack reducer). Open it in any slicer; on a smaller bed, use the slicer's Arrange to split it onto two plates.
+
 | File | Qty | Orientation |
 | --- | --- | --- |
 | `base_pcb_antenna.stl` (or `base_sma_antenna.stl`) | 1 | flat back down, no supports |

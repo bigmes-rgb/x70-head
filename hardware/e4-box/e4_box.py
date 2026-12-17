@@ -354,6 +354,42 @@ def to_tm(man):
     mesh = man.to_mesh()
     return trimesh.Trimesh(vertices=np.asarray(mesh.vert_properties)[:, :3], faces=np.asarray(mesh.tri_verts), process=False)
 
+# one plate, every printed part in print orientation and in the quantity to print (fits a 220 x 210 mm bed)
+PLATE = [('base_pcb_antenna.stl', 'Base', 1), ('lid.stl', 'Lid', 1), ('cam.stl', 'Cam', 4), ('knob.stl', 'Knob', 4),
+         ('jack_reducer.stl', 'Jack reducer (only for an 8 mm jack)', 1), ('pcb_rivet.stl', 'Push-rivet', 6)]
+def write_3mf(path, parts):
+    """Core 3MF (any slicer): one object per printed part, placed on a 220 x 210 mm plate, millimetres."""
+    import zipfile, io
+    items, x, y, row_h = [], 0.0, 0.0, 0.0
+    for fname, label, qty in PLATE:
+        t = to_tm(parts[fname])
+        for q in range(qty):
+            ext = t.extents
+            if x + ext[0] > 220.0: x, y, row_h = 0.0, y + row_h + 6.0, 0.0
+            v = np.asarray(t.vertices) - t.bounds[0] + [x, y, 0.0]
+            items.append((label if qty == 1 else f'{label} {q + 1}', v, np.asarray(t.faces)))
+            x += ext[0] + 6.0; row_h = max(row_h, ext[1])
+    out = io.StringIO()
+    out.write('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" '
+              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+              '<metadata name="Title">E4 head box</metadata>\n<metadata name="Description">PETG, 4 walls, 25% infill. '
+              'Knob and cam fit first.</metadata>\n<resources>\n')
+    for i, (label, v, f) in enumerate(items, 1):
+        out.write(f'<object id="{i}" name="{label}" type="model"><mesh><vertices>\n')
+        out.write(''.join(f'<vertex x="{a:.4f}" y="{b:.4f}" z="{c:.4f}"/>\n' for a, b, c in v))
+        out.write('</vertices><triangles>\n')
+        out.write(''.join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>\n' for a, b, c in f))
+        out.write('</triangles></mesh></object>\n')
+    out.write('</resources>\n<build>\n' + ''.join(f'<item objectid="{i}"/>\n' for i in range(1, len(items) + 1)) + '</build>\n</model>\n')
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                   '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
+        z.writestr('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
+        z.writestr('3D/3dmodel.model', out.getvalue())
+    print(os.path.basename(path), len(items), 'objects')
+
 if __name__ == '__main__':
     # print orientations: base floor down; lid outside face down; cam flat, shaft up; knob top down; rivet on a flat
     stl = {'base_pcb_antenna.stl': base(False), 'base_sma_antenna.stl': base(True),
@@ -362,6 +398,8 @@ if __name__ == '__main__':
     for n, m in stl.items():
         t = to_tm(m); t.export(os.path.join(A.out, n))
         print(n, 'watertight' if t.is_watertight else 'NOT WATERTIGHT', [round(float(v), 1) for v in t.extents])
+
+    write_3mf(os.path.join(A.out, 'e4_box_plate.3mf'), stl)
 
     Q.update(seg=28, slices=10); mf.set_circular_segments(28)   # lighter picture
     scene = trimesh.Scene()
