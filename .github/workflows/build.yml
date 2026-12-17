@@ -2,6 +2,14 @@ name: Build firmware
 on:
   push:
     branches: [main]
+    # A new build number (and the "update available" it brings) only when the firmware, its tests or the installer
+    # site change: builds 58 and 59 were the same firmware as 57, released for a change to the 3D-printed box.
+    paths:
+      - 'x70_head/**'
+      - 'x70_joystick/**'
+      - 'tests/**'
+      - 'site/**'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 permissions:
   contents: write

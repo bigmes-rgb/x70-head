@@ -27,6 +27,7 @@
 #define FW_BUILD 0          // stamped by the automatic build - leave as it is
 const char *FW_BASE = "https://github.com/bigmes-rgb/x70-head/releases/latest/download/";
 const char *FW_FILE = "x70_joystick.bin";
+const char *FW_SITE = "https://bigmes-rgb.github.io/x70-head/";   // the installer site: tried first, like the head does
 const char *AP_NAME = "X70-Joystick";
 const char *DEFAULT_PASS = "x70head123";   // device password until you change it on the box's page
 
@@ -239,6 +240,23 @@ void otaStart() {                              // on trial now? Or was a new bui
   fwMsg = String("The new build stopped in its first minute (a crash, or the power went off), so the box went back to build ") + FW_BUILD + ".";
   Serial.println(fwMsg);
 }
+// The box starts the build its last update chose (see the head's slotCheck): if it runs the other half of its flash,
+// it restarts once into the chosen one; if that happens again, it is left as it is and said on the box's page.
+RTC_NOINIT_ATTR uint32_t slotRetry;
+const uint32_t SLOT_RETRY = 0x5107A11Du;
+void slotCheck() {
+  const esp_partition_t *run = esp_ota_get_running_partition(), *boot = esp_ota_get_boot_partition();
+  esp_app_desc_t d; esp_ota_img_states_t st;
+  bool wrong = run && boot && run->address != boot->address && esp_ota_get_partition_description(boot, &d) == ESP_OK &&
+               !(esp_ota_get_state_partition(boot, &st) == ESP_OK && (st == ESP_OTA_IMG_INVALID || st == ESP_OTA_IMG_ABORTED));
+  Serial.printf("Flash: runs %s, chosen %s\n", run ? run->label : "?", boot ? boot->label : "?");
+  if (!wrong) { slotRetry = 0; return; }
+  if (slotRetry == SLOT_RETRY) { slotRetry = 0; fwMsg = String("The box started ") + run->label + " although " + boot->label + " holds its newest build, twice: left as it is."; return; }
+  slotRetry = SLOT_RETRY;
+  Serial.println(F("Started the other half of the flash than the one chosen: restarting into it"));
+  delay(200);
+  ESP.restart();
+}
 
 void setup() {
   Serial.begin(115200);
@@ -248,6 +266,7 @@ void setup() {
   analogSetPinAttenuation(PIN_A, ADC_11db); analogSetPinAttenuation(PIN_B, ADC_11db);
   prefs.begin("x70joy", false);
   otaStart();
+  slotCheck();
   loadSpan(A); loadSpan(B);
   delay(800);
   long ca = 0, cb = 0; for (int i = 0; i < 20; i++) { ca += readAvg(PIN_A); cb += readAvg(PIN_B); delay(20); }
@@ -337,13 +356,26 @@ void setup() {
 
 void selfUpdate() {                            // downloads and installs the newest joystick firmware, then restarts
   otaKeep("an update starts");                 // never once the new build is written: that would keep it untried
-  WiFiClientSecure c; c.setInsecure();
-  c.setHandshakeTimeout(15);                   // seconds; a stalled secure connection otherwise holds the box for 2 minutes
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  httpUpdate.rebootOnUpdate(true);
+  httpUpdate.rebootOnUpdate(true);             // a written build restarts the box into it at once
   sendToHead("J,0.000,0.000");
-  t_httpUpdate_return r = httpUpdate.update(c, String(FW_BASE) + FW_FILE);
-  if (r == HTTP_UPDATE_FAILED) { fwMsg = "Update failed: " + httpUpdate.getLastErrorString(); Serial.println(fwMsg); }
+  // Up to 4 tries: the installer site first (one host, no redirect), then GitHub's release link, in turn. On 16 Dec
+  // the box's update kept failing with the release link alone, and said why only on its own page.
+  String err;
+  for (int attempt = 1; attempt <= 4; attempt++) {
+    WiFiClientSecure c; c.setInsecure();
+    c.setHandshakeTimeout(15);                 // seconds; a stalled secure connection otherwise holds the box for 2 minutes
+    String url = (attempt % 2) ? String(FW_SITE) + FW_FILE + "?t=" + String(esp_random()) : String(FW_BASE) + FW_FILE;
+    httpUpdate.update(c, url);                 // comes back only if it failed
+    char tls[64] = ""; int te = c.lastError(tls, sizeof tls);
+    err = httpUpdate.getLastErrorString(); if (te) { err += " / "; err += tls; }
+    Serial.printf("Update try %d failed: %s\n", attempt, err.c_str());
+    delay(3000);
+  }
+  fwMsg = "Update failed after 4 tries: " + err;
+  Serial.println(fwMsg);
+  char m[96]; snprintf(m, sizeof m, "F,%.80s (free %u KB)", err.c_str(), (unsigned)(ESP.getFreeHeap() / 1024));
+  for (int i = 0; i < 3; i++) { sendToHead(m); delay(15); }   // the head logs it: it reaches the OBS window and the reports
 }
 
 void loop() {

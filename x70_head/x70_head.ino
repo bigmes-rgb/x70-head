@@ -337,6 +337,44 @@ void otaStart() {
   ev("UPDATE UNDONE: the new build stopped in its first minute, back on build %d", FW_BUILD);
   prefs.putString("updmsg", String("The new build stopped in its first minute (a crash, or the power went off), so the head went back to build ") + FW_BUILD + ". Update again to retry.");
 }
+// ---------------- the head starts the build its last update chose ----------------
+// The head holds two builds, one in each half of its flash (app0, app1); a small table says which to start. On 16 Dec
+// an E4 came back from a power-up on the build before its update, although the update had run and been kept. So at
+// every start the head says which half it runs and what the other holds, and if it is not running the half the table
+// chose, it restarts once into that one (before the motors are switched on). If it comes back on the same half again,
+// it is left as it is and said, so a half that will not start can never keep it restarting.
+RTC_NOINIT_ATTR uint32_t slotRetry;               // kept through a restart by the firmware, random after a power-up
+const uint32_t SLOT_RETRY = 0x5107A11Du;
+String slotInfo(const esp_partition_t *p) {       // "app1 Dec 17 02:29 kept"
+  if (!p) return "none";
+  esp_app_desc_t d; esp_ota_img_states_t st; String s = p->label;
+  if (esp_ota_get_partition_description(p, &d) != ESP_OK) return s + " empty";
+  s += ' '; s += String(d.date).substring(0, 6); s += ' '; s += String(d.time).substring(0, 5); s += ' ';
+  if (esp_ota_get_state_partition(p, &st) != ESP_OK) return s + "as installed";
+  return s + (st == ESP_OTA_IMG_VALID ? "kept" : st == ESP_OTA_IMG_PENDING_VERIFY ? "on trial" : st == ESP_OTA_IMG_NEW ? "new" :
+              st == ESP_OTA_IMG_INVALID || st == ESP_OTA_IMG_ABORTED ? "undone" : "as installed");
+}
+void slotCheck() {
+  const esp_partition_t *run = esp_ota_get_running_partition(), *boot = esp_ota_get_boot_partition(),
+                        *other = esp_ota_get_next_update_partition(NULL);
+  String note = prefs.getString("slotfix", "");
+  if (note.length()) { ev("%s", note.c_str()); prefs.remove("slotfix"); }
+  ev("flash: runs %s; other %s", slotInfo(run).c_str(), slotInfo(other).c_str());
+  esp_app_desc_t d; esp_ota_img_states_t st;
+  bool wrong = run && boot && run->address != boot->address && esp_ota_get_partition_description(boot, &d) == ESP_OK &&
+               !(esp_ota_get_state_partition(boot, &st) == ESP_OK && (st == ESP_OTA_IMG_INVALID || st == ESP_OTA_IMG_ABORTED));
+  if (!wrong) { slotRetry = 0; return; }
+  if (slotRetry == SLOT_RETRY) {
+    slotRetry = 0;
+    ev("WRONG BUILD STARTED again: %s is chosen, %s runs; left as it is", boot->label, run->label);
+    return;
+  }
+  slotRetry = SLOT_RETRY;
+  prefs.putString("slotfix", String("had started ") + run->label + " (build " + FW_BUILD + ") though " + boot->label + " was chosen: restarted into it");
+  Serial.printf("Started %s although %s is chosen: restarting into it\n", run->label, boot->label);
+  delay(200);
+  ESP.restart();
+}
 bool driversDown = false;                // true while a driver is not answering (no 12 V)
 // The wiring check (below) talks to the drivers from its own task. While it runs, nothing else uses the drivers'
 // line: the two would talk over each other on the one wire, and replies would be lost or mixed up.
@@ -1090,11 +1128,14 @@ void joyBoxPoll() {
   for (int guard = 0; guard < 8; guard++) {
     int sz = joyUdp.parsePacket();
     if (sz <= 0) return;
-    char b[40]; int n = joyUdp.read((uint8_t *)b, sizeof b - 1); if (n <= 0) continue; b[n] = 0;
+    char b[100]; int n = joyUdp.read((uint8_t *)b, sizeof b - 1); if (n <= 0) continue; b[n] = 0;
     float x, y; long id; int k;
     if (joyUdp.remoteIP() != joyIP) ev("joystick box talking from %s", joyUdp.remoteIP().toString().c_str());
     joyIP = joyUdp.remoteIP();
     if (sscanf(b, "J,%f,%f", &x, &y) == 2) { joyInput(x, y, 1); joySeenMs = millis(); }
+    else if (b[0] == 'F' && b[1] == ',') {                                           // the box could not update itself: why
+      static uint32_t lastF = 0; if (lastF == 0 || millis() - lastF > 5000) { lastF = millis(); ev("joystick box update FAILED: %.60s", b + 2); }
+    }
     else if (sscanf(b, "H,%d", &k) == 1) {                                           // joystick box heartbeat: build number, tracking switch
       joyBuild = k; joySeenMs = millis();
       int sw = -1; static int lastSw = -1;
@@ -1285,7 +1326,7 @@ void webSetup() {
   web.on("/diag", []() {                                // everything about why the head is or is not moving, as text to copy
     static const char *WHY[] = {"idle (no command)", "moving", "no stepper", "REFUSED: motors off", "driving to a preset / map point", "REFUSED: at the motor's HIGH limit", "REFUSED: at the motor's LOW limit", "starting / stopping"};
     String t; t.reserve(3000); char l[300]; uint32_t now = millis();
-    snprintf(l, sizeof l, "X70 head build %d on the %s, up %lu s. motors %s, tracking %s, manual hold %ld ms, OBS %s, top %d RPM, slow cap %d RPM\n", FW_BUILD, board->name, now / 1000, motorsOn ? "ON" : "OFF", trackingOn ? "allowed" : "blocked", (long)(int32_t)(manualUntil - now), obsUp ? "connected" : "not connected", (int)maxRpm, (int)SLOW_CAP_RPM); t += l;
+    snprintf(l, sizeof l, "X70 head build %d (%s) on the %s, up %lu s. motors %s, tracking %s, manual hold %ld ms, OBS %s, top %d RPM, slow cap %d RPM\n", FW_BUILD, esp_ota_get_running_partition() ? esp_ota_get_running_partition()->label : "?", board->name, now / 1000, motorsOn ? "ON" : "OFF", trackingOn ? "allowed" : "blocked", (long)(int32_t)(manualUntil - now), obsUp ? "connected" : "not connected", (int)maxRpm, (int)SLOW_CAP_RPM); t += l;
     for (int i = 0; i < 2; i++) {
       Axis &x = *AX[i];
       long pos = x.st ? x.st->getCurrentPosition() : 0;
@@ -1432,6 +1473,7 @@ void setup() {
   { static const char *why[] = {"unknown", "power-up", "external reset", "restart by the firmware", "CRASH (panic)", "CRASH (watchdog)", "CRASH (watchdog)", "CRASH (watchdog)", "deep sleep", "POWER DIP (brown-out)", "SDIO"};
     int r = (int)esp_reset_reason(); ev("started, build %d: %s", FW_BUILD, r >= 0 && r <= 10 ? why[r] : "unknown"); }
   loadAll();
+  slotCheck();                                  // the build the last update chose, or one restart into it
   { // which board? its drivers answer on its own line; otherwise the one remembered (a start without 12 V)
     const uint8_t kept = prefs.getUChar("board", 0);
     const bool e4 = boardAnswers(BOARD_E4), v3 = !e4 && boardAnswers(BOARD_V3);
