@@ -1,36 +1,27 @@
 # E4 head box
 
-A slim printed box for the FYSETC E4 board that clamps onto the head's flat arm.
+A slim printed box for the FYSETC E4 board that snaps onto the head's flat arm. Everything is printed except a 5.5 × 2.1 mm barrel jack: no screws, nuts or inserts.
 
-- **Bottom face** (point it down): a 5.5 × 2.1 mm barrel jack and two PG7 cable glands for the pan (X) and tilt (Y) motor cables. Inside, a 15 mm cable bay gives the gland nuts and the cable bends room.
-- **Right side:** a cut-out for the board's USB-B socket (first flash only). Print `base_sma_antenna.stl` instead of `base_pcb_antenna.stl` if your E4 has the external-antenna module; it has a 6.6 mm hole for the SMA socket.
-- **Lid:** vent slots over the four motor drivers; four M3 countersunk screws into heat-set inserts.
-- **Back:** two rails either side of the arm, with M4 nuts sliding inside them. Two clamp bars behind the arm pull the box tight at any height, whichever way the arm's hexagon cut-outs fall.
+- **Cable glands:** printed in three parts each (body, nut, cap), on the bottom face (point it down). The body screws through the wall into the nut inside. The cap screws on outside and squeezes six collet fingers around the motor wires: a 4.8 mm bundle is gripped when it is fully tight, and the bore takes up to 6.8 mm.
+- **Board:** four printed push-rivets go through the E4's mounting holes and click under a ledge in each standoff. To release one, pinch its split tip from the back.
+- **Lid:** five sprung tabs click into windows in the walls. Press each one in through its window to open.
+- **Arm:** two clips slide into a dovetail rail on the back. The rail is closed at the top, so the box hangs on the upper clip. Each clip has a stiff hook and a sprung hook with a pull tab: hook one edge of the arm, press the other until it clicks.
+- **The bought part:** a DC-022B panel jack (5.5 × 2.1 mm, 8 mm thread), wired to PWR IN.
+- USB-B access on the right side (first flash only). Print `base_sma_antenna.stl` if your E4 has the external-antenna module.
 
-Outer size 105.4 × 96.9 × 28 mm (34 mm including the rails). Board geometry is from FYSETC's E4 V1.0 dimension drawing (90 × 67 mm, 4 × Ø3.2 mm holes on an 83.5 × 60.5 mm pattern) and the E4 product photos. The script checks that the board, connectors, glands and jack clear the box and the lid.
+Outer size 105.4 × 96.9 × 28 mm (32 mm with the rail). Board geometry comes from FYSETC's E4 V1.0 dimension drawing (90 × 67 mm, 4 × Ø3.2 mm holes on an 83.5 × 60.5 mm pattern) and the E4 photos. These pairs were checked to have zero intersection: board, connectors, glands, clips and arm against the box and lid; the gland nut and cap against the body. The cap squeezes the fingers only in its last turn.
 
-## Files
+## Printing (PETG, 4 walls, 25 % infill)
 
-| File | Print |
-| --- | --- |
-| `base_pcb_antenna.stl` | 1. Rails down. The floor bridges the arm channel; add support there if your printer sags on 34 mm bridges. |
-| `base_sma_antenna.stl` | instead of the one above, for the external-antenna E4 |
-| `lid.stl` | 1, outside face down |
-| `clamp_bar.stl` | 2, flat side down (the raised pad faces the arm) |
+| File | Qty | Orientation |
+| --- | --- | --- |
+| `base_pcb_antenna.stl` (or `base_sma_antenna.stl`) | 1 | floor down, rail on the plate |
+| `lid.stl` | 1 | outside face down |
+| `arm_clip.stl` | 2 | standing on its end (as exported) |
+| `gland_body.stl`, `gland_cap.stl`, `gland_nut.stl` | 2 each | upright, 0.12 to 0.16 mm layers for the threads |
+| `pcb_rivet.stl` | 4 (print 6) | lying on a flat (as exported) |
 
-PETG, 0.2 mm layers, 4 walls, 25 % infill.
-
-## Parts
-
-| Part | Qty |
-| --- | --- |
-| PG7 nylon cable gland (3 to 6.5 mm cable) | 2 |
-| DC-022B panel jack 5.5 × 2.1 mm (8 mm thread) | 1 |
-| M3 heat-set insert, 4 mm long | 8 |
-| M3 × 6 pan head (board) | 4 |
-| M3 × 8 countersunk (lid) | 4 |
-| M4 × 16 socket head + M4 nut (clamp) | 4 + 4 |
-| Red/black wire, 0.5 mm², about 25 cm (jack to PWR IN) | 1 |
+PLA snaps tend to break; use PETG. Print one clip and one gland first and check the fit.
 
 ## Changing it
 
@@ -39,4 +30,4 @@ pip install manifold3d trimesh
 python3 e4_box.py --arm-width 32 --arm-thick 6 --out out
 ```
 
-`--arm-width` and `--arm-thick` set the rails and clamp bars for the head's arm; the defaults are estimates from photos, so measure the arm first. Every other dimension is a named value at the top of the script.
+The clips snap over the arm's edges with 0.15 mm of play, so set `--arm-width` and `--arm-thick` from caliper readings. The defaults are estimates from photos. Every other dimension is a named value at the top of the script.
