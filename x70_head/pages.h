@@ -294,7 +294,7 @@ case 30:W=['You are driving','The joystick has the camera. Tracking takes over a
 case 31:W=['Going to a preset','Tracking takes over again when the camera gets there.'];break;
 case 32:W=['Waiting: another camera is on air','The tracker sees the switcher\'s program, which is not the X70 right now, so it holds still. It looks again when the countdown ends.'];break;
 case 33:W=['Paused','Tracking is paused. Press Resume in the Face Tracker dock to carry on.'];break;
-case 40:W=['Tracking is blocked','The CW/CCW switch on the joystick box, "Follow the presenter" in the X70 Head window, or the head\'s page has tracking switched off. The joystick still works.'];break;
+case 40:W=['Tracking off (joystick or head)','Switch it back on with the button on the joystick box, in the X70 Head window or on the head\'s page. The joystick still drives the camera.'];break;
 case 41:W=['The motors are off','Switch the motors on, on the head\'s page.'];break;
 case 50:W=['Tracking is off','The Face Tracker filter is switched off. The camera stays where it is.'];break;
 default:W=['Starting','Waiting for the first pictures and the camera\'s answer.']}
@@ -309,7 +309,7 @@ return{s:'Automatic',l:'Automatic: following the biggest person on stage. LOCK t
 function esc(x){return String(x).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 // ---- everything on the page follows the head's status
 function show(s){S=s;var mv=s.src;
-var H=s.ust>0?['Updating…','']:!s.on?['Motors are off','b']:mv==1?['You are driving','j']:mv==2?(s.trk&&s.obs?['Following the presenter','t']:['Moving to a preset','']):s.stp?['Stopped','b']:mv==3?['Tracking is blocked','']:['Holding still',''];
+var H=s.ust>0?['Updating…','']:!s.on?['Motors are off','b']:mv==1?['You are driving','j']:mv==2?(s.trk&&s.obs?['Following the presenter','t']:['Moving to a preset','']):s.stp?['Stopped','b']:mv==3?['Tracking off (joystick or head)','']:['Holding still',''];
 // the tracker's own words when it is talking (the head's own state wins while updating, motors off, or the page's stick)
 var T=(s.ust>0||!s.on||mv==1||s.stp)?null:trkWords(s.ts);
 if(T)H=[T.h,['','t','j','b'][T.lv]||''];
@@ -571,7 +571,7 @@ case 30:W=['You are driving','The joystick has the camera. Tracking takes over a
 case 31:W=['Going to a preset','Tracking takes over again when the camera gets there.'];break;
 case 32:W=['Waiting: another camera is on air','The tracker sees the switcher\'s program, which is not the X70 right now, so it holds still. It looks again when the countdown ends.'];break;
 case 33:W=['Paused','Tracking is paused. Press Resume in the Face Tracker dock to carry on.'];break;
-case 40:W=['Tracking is blocked','The CW/CCW switch on the joystick box, "Follow the presenter" in the X70 Head window, or the head\'s page has tracking switched off. The joystick still works.'];break;
+case 40:W=['Tracking off (joystick or head)','Switch it back on with the button on the joystick box, in the X70 Head window or on the head\'s page. The joystick still drives the camera.'];break;
 case 41:W=['The motors are off','Switch the motors on, on the head\'s page.'];break;
 case 50:W=['Tracking is off','The Face Tracker filter is switched off. The camera stays where it is.'];break;
 default:W=['Starting','Waiting for the first pictures and the camera\'s answer.']}
@@ -596,11 +596,11 @@ function trkShow(s){whoShow(s);var T=trkWords(s.ts),k=$('tk');k.hidden=!T;if(!T)
 k.className=(['','g','a','r'][T.lv]||'')+(T.mv?' mv':'');$('tkh').innerHTML=esc(T.h)+(T.cd>=0?' <em>\u00b7 '+T.cd+' s</em>':'');
 $('tkd').textContent=T.d;$('tkc').textContent=T.c;$('tkc').hidden=!T.c;$('tkb').hidden=T.pr<0;if(T.pr>=0)$('tkb').firstChild.style.width=T.pr+'%'}
 function head(s){H=s;trkShow(s);var w='';if(!(s.gp>0)||!(s.gt>0))w='Gear ratios are not set on the head page, so tracking speeds are not calibrated. ';
-if(!s.trk)w+=s.stp?'Tracking is off after STOP: tap the button below to allow it again. ':'Tracking is blocked (CW/CCW button is out). ';$('hw').textContent=w;
+if(!s.trk)w+=s.stp?'Tracking is off after STOP: tap the button below to allow it again. ':'Tracking is off: switch it on with the button below or the one on the joystick box. ';$('hw').textContent=w;
 $('old').hidden=!!s.v2;$('new').textContent=s.v2?'The tracker sets the movement itself: feel, speed and smoothness are chosen below, in one place.':'';$('adr').textContent='Head '+(s.ip||'?')+'   Joystick '+(s.jip||'not seen');
 if(document.activeElement!=$('tsc'))$('tsc').value=s.tsc;$('v_tsc').textContent=(+s.tsc).toFixed(2)+' x';
 if(document.activeElement!=$('tramp'))$('tramp').value=s.tramp;$('v_tramp').textContent=(+s.tramp).toFixed(1)+' s';
-$('trk').textContent=s.trk?'Face tracking allowed (tap to block)':'Face tracking BLOCKED (tap to allow)';$('trk').className=s.trk?'on':'sv'}
+$('trk').textContent=s.trk?'Tracking is on (tap to switch off)':'Tracking is OFF (tap to switch on)';$('trk').className=s.trk?'on':'sv'}
 $('tsc').oninput=function(){$('v_tsc').textContent=(+this.value).toFixed(2)+' x'};$('tsc').onchange=function(){q('/set?tsc='+this.value).then(function(){if(SRC)paint()})};
 $('tramp').oninput=function(){$('v_tramp').textContent=(+this.value).toFixed(1)+' s'};$('tramp').onchange=function(){q('/set?tramp='+this.value)};
 $('trk').onclick=function(){q('/trk?on='+(H.trk?0:1))};
