@@ -285,6 +285,9 @@ void setup() {
     }
   }
   b1.last = digitalRead(PIN_BTN1) == LOW; b2.last = digitalRead(PIN_BTN2) == LOW;
+  // (read before it is used: until build 66 a box with "Reverse this button" on reported the switch the wrong way
+  // round after every restart, until the switch was moved)
+  trkInvert = prefs.getBool("trkinv", false);
   trkWanted = b2.last != trkInvert;
   evtId = esp_random() & 0xFFFFF;
   Serial.printf("\n=== X70 joystick box ===\nCentre: top sensor %d, side sensor %d (expect roughly 1500 to 2600)\n", A.centre, B.centre);
@@ -292,7 +295,6 @@ void setup() {
     Serial.println(F("A centre reading is far off: check that sensor's three wires (3V3 / signal / GND)."));
   wifiSsid = prefs.getString("ssid", ""); wifiPass = prefs.getString("wpass", ""); wifiSsid2 = prefs.getString("ssid2", ""); wifiPass2 = prefs.getString("wpass2", ""); devPass = prefs.getString("dpass", DEFAULT_PASS);
   swapAxes = prefs.getBool("swap", true); flipLR = prefs.getBool("flx", false); flipUD = prefs.getBool("fly", false);
-  trkInvert = prefs.getBool("trkinv", false);
   Serial.printf("Build %d\n", FW_BUILD);
   WiFi.setHostname("x70joystick");
   joinSavedWifi();
@@ -428,7 +430,12 @@ void loop() {
   }
   if (wifiRestartAt != 0 && (int32_t)(now - wifiRestartAt) >= 0) { otaKeep("restart for new Wi-Fi details"); ESP.restart(); }
   if (otaTrial && now > 60000UL && (wifi || apMode)) otaKeep("ran normally for a minute");
-  if (updateRequested && wifi) { updateRequested = false; selfUpdate(); }
+  if (updateRequested && wifi) {
+    updateRequested = false; selfUpdate();
+    // It failed (else the box has restarted). The head sends its order several times over, and those copies waited
+    // in the queue: each started another four tries, and the stick did nothing for all of them.
+    for (int i = 0; i < 16 && cmdUdp.parsePacket() > 0; i++) {}
+  }
 
   if (now - lastSend >= 25) {                                     // 40 times a second, for a quick response
     lastSend = now;
