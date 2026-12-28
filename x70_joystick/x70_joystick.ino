@@ -396,6 +396,7 @@ void loop() {
   }
   if (cmdUdp.parsePacket() > 0) {
     char b[360]; int n = cmdUdp.read((uint8_t *)b, sizeof b - 1); b[n > 0 ? n : 0] = 0;
+    cmdUdp.clear();                                  // (a longer packet's rest: left there, no other would ever come in)
     // Orders that change the box (update, Wi-Fi details, stick directions) are taken only from the head it works with,
     // once that head is known: any other device on the church network is ignored.
     const bool fromHead = !headKnown() || cmdUdp.remoteIP() == headIP;

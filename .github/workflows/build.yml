@@ -47,6 +47,7 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/joystick_feel_test.cpp -o joystick_feel_test
           ./joystick_feel_test x70_head/x70_head.ino
+          bash tests/second_line_test.sh
       - name: Stamp build number
         run: |
           sed -i "s/^#define FW_BUILD 0 /#define FW_BUILD ${{ github.run_number }} /" x70_head/x70_head.ino x70_joystick/x70_joystick.ino

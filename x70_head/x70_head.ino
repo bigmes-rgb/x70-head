@@ -141,6 +141,8 @@ bool  stopHeld = false;    // tracking was blocked by STOP: it stays blocked unt
 float trackScale = 0.2f;   // tracking speed scale: 1.0 = the speeds of a Sony PTZ camera, lower = finer and gentler (tune page)
 float trackRamp  = 0.5f;   // seconds for a tracking speed change to ease in / out (tune page)
 uint32_t viscaLastMs = 0;  // last pan/tilt command from OBS
+uint32_t viscaUdpMs = 0;   // ... and the last one that came over UDP (the plugin's second line)
+bool viscaDrove = false;   // the packet just handled was a pan/tilt command
 // Protocol 2 tracking profile, camera degrees: set by the tracker (8x 01 7E 03), so the plugin knows exactly how the head
 // moves. Defaults until the tracker says otherwise.
 float trkAcc = 8.0f, trkDec = 14.0f, trkJerk = 60.0f;   // deg/s^2, deg/s^2, deg/s^3
@@ -888,7 +890,7 @@ int nib4(const uint8_t *p) { return (int16_t)(((p[0] & 15) << 12) | ((p[1] & 15)
 void v2Speeds(const uint8_t *q) {
   int16_t pv = (int16_t)(uint16_t)((q[0] & 15) << 12 | (q[1] & 15) << 8 | (q[2] & 15) << 4 | (q[3] & 15));
   int16_t tv = (int16_t)(uint16_t)((q[4] & 15) << 12 | (q[5] & 15) << 8 | (q[6] & 15) << 4 | (q[7] & 15));
-  viscaLastMs = millis(); v2Count++; viscaFine = false;
+  viscaLastMs = millis(); viscaDrove = true; v2Count++; viscaFine = false;
   if (v2PrevMs != 0 && viscaLastMs - v2PrevMs < 5000 && viscaLastMs - v2PrevMs > v2GapMax) v2GapMax = viscaLastMs - v2PrevMs;   // longer = not driving
   v2PrevMs = viscaLastMs;
   const float kp = pan.gear > 0 ? pan.gear * STEPS_PER_TURN / 360.0f : 0, kt = tilt.gear > 0 ? tilt.gear * STEPS_PER_TURN / 360.0f : 0;
@@ -978,7 +980,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
       int16_t pv = (int16_t)(uint16_t)((p[4] & 15) << 12 | (p[5] & 15) << 8 | (p[6] & 15) << 4 | (p[7] & 15));
       int16_t tv = (int16_t)(uint16_t)((p[8] & 15) << 12 | (p[9] & 15) << 8 | (p[10] & 15) << 4 | (p[11] & 15));
       float ps = fineSps(pan, pv * 0.01f, false), ts = fineSps(tilt, tv * 0.01f, true);
-      viscaLastMs = millis();
+      viscaLastMs = millis(); viscaDrove = true;
       pan.v2 = tilt.v2 = false; viscaFine = true;
       pan.viscaCmd  = pv < 0 ? -ps : ps;                                     // + = right
       tilt.viscaCmd = tv < 0 ? ts : -ts;                                     // + = down, as in the standard command
@@ -986,7 +988,7 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
       if (!trackingOn) pan.viscaCmd = tilt.viscaCmd = 0;
     } else if (n >= 9 && p[2] == 0x06 && p[3] == 0x01) {                    // pan/tilt drive
       float ps = viscaSps(pan, p[4], false), ts = viscaSps(tilt, p[5], true);
-      viscaLastMs = millis();
+      viscaLastMs = millis(); viscaDrove = true;
       pan.v2 = tilt.v2 = false; viscaFine = false;
       pan.viscaCmd  = p[6] == 0x01 ? -ps : (p[6] == 0x02 ? ps : 0);         // 01 left, 02 right
       if (p[6] != 0x03 || p[7] != 0x03) lastInputMs = millis();
@@ -1011,12 +1013,20 @@ int viscaHandle(const uint8_t *p, int n, uint8_t *out) {
   const uint8_t r[] = {0x90, 0x50, 0xFF}; memcpy(out, r, sizeof r); return sizeof r;   // address set / IF_clear
 }
 
+// The tracker's TCP connection went away or came anew: stop, unless its speeds are coming in over UDP (its second line)
+// at this moment. Braking for the few hundredths until the next one is a jerk in the picture. Should they stop as well,
+// the motors ease out by themselves (V2_DEADMAN_MS and the others).
+void viscaLinkGone() {
+  if (viscaUdpMs != 0 && millis() - viscaUdpMs < 250) return;
+  pan.viscaCmd = tilt.viscaCmd = 0;
+}
+
 void viscaPoll() {
   static uint8_t buf[32]; static int len = 0;
   uint8_t out[48];
   // TCP (Face Tracker PTZ "VISCA over TCP")
   if (obsUp && (!viscaClient || !viscaClient.connected())) {
-    obsUp = false; viscaClient.stop(); pan.viscaCmd = tilt.viscaCmd = 0; len = 0; ev("OBS disconnected (it reconnects when replies are late)");     // tracker went away: stop
+    obsUp = false; viscaClient.stop(); viscaLinkGone(); len = 0; ev("OBS disconnected (it reconnects when replies are late)");     // tracker went away: stop
   }
   // A new connection always takes over. OBS opens one only when its old one has stopped answering; after a Wi-Fi
   // drop the head may never hear that the old one closed, and then waited on it for ever while OBS knocked in vain
@@ -1025,7 +1035,7 @@ void viscaPoll() {
     WiFiClient c = viscaTcp.accept();
     if (c) {
       if (viscaClient && viscaClient.connected()) { obsReplaced++; ev("OBS connected again: the earlier connection was dead, closed"); }
-      viscaClient.stop(); pan.viscaCmd = tilt.viscaCmd = 0;
+      viscaClient.stop(); viscaLinkGone();
       obsUp = true; viscaClient = c; viscaClient.setNoDelay(true); len = 0; ev("OBS connected from %s", c.remoteIP().toString().c_str());
     }
   }
@@ -1046,21 +1056,26 @@ void viscaPoll() {
           else {
             obsDropped++;
             if (stuckSince == 0) stuckSince = millis() | 1;
-            else if (millis() - stuckSince > 2000) { stuckSince = 0; obsKicked++; obsUp = false; viscaClient.stop(); pan.viscaCmd = tilt.viscaCmd = 0; ev("OBS connection stuck (takes no replies): closed"); break; }
+            else if (millis() - stuckSince > 2000) { stuckSince = 0; obsKicked++; obsUp = false; viscaClient.stop(); viscaLinkGone(); ev("OBS connection stuck (takes no replies): closed"); break; }
           }
         }
       }
     }
   }
   // UDP (PTZ Controls "VISCA over IP", Sony style: 8-byte header, then the VISCA packet)
-  int sz = viscaUdp.parsePacket();
-  if (sz >= 9 && sz <= 40) {
+  // Several a turn: what queued up during a Wi-Fi hiccup is through at once, and the newest speed counts.
+  for (int guard = 0; guard < 8; guard++) {
+    int sz = viscaUdp.parsePacket();
+    if (sz <= 0) break;
     uint8_t pk[40]; int got = viscaUdp.read(pk, sizeof pk);
-    if (got >= 9) {
+    // What is left of a packet has to go: while one lies there unread, parsePacket() never gives the next one, and a
+    // single stray packet (too short, too long) closed this line until the head was restarted.
+    viscaUdp.clear();
+    if (sz >= 9 && sz <= 40 && got >= 9) {
       uint8_t rp[64]; int r = 0; uint16_t type = (pk[0] << 8) | pk[1];
       memcpy(rp, pk, 8);
       if (type == 0x0200) { rp[0] = 0x02; rp[1] = 0x01; rp[8] = 0x01; r = 1; }             // reset sequence number
-      else { rp[0] = 0x01; rp[1] = 0x11; r = viscaHandle(pk + 8, got - 8, rp + 8); }
+      else { rp[0] = 0x01; rp[1] = 0x11; viscaDrove = false; r = viscaHandle(pk + 8, got - 8, rp + 8); if (viscaDrove) viscaUdpMs = millis(); }
       for (int i = 0, start = 0; i < r; i++) if (rp[8 + i] == 0xFF || type == 0x0200) {     // one datagram per reply (ACK, then completed)
         uint8_t one[64]; int m = i - start + 1;
         memcpy(one, rp, 8); memcpy(one + 8, rp + 8 + start, m); one[2] = 0; one[3] = (uint8_t)m;
@@ -1170,7 +1185,10 @@ void joyBoxPoll() {
   for (int guard = 0; guard < 8; guard++) {
     int sz = joyUdp.parsePacket();
     if (sz <= 0) return;
-    char b[100]; int n = joyUdp.read((uint8_t *)b, sizeof b - 1); if (n <= 0) continue; b[n] = 0;
+    char b[100]; int n = joyUdp.read((uint8_t *)b, sizeof b - 1);
+    joyUdp.clear();                                                                  // (a longer packet's rest: left there, no other would ever come in)
+    if (n <= 0) continue;
+    b[n] = 0;
     float x, y; long id; int k;
     if (joyUdp.remoteIP() != joyIP) ev("joystick box talking from %s", joyUdp.remoteIP().toString().c_str());
     joyIP = joyUdp.remoteIP();
