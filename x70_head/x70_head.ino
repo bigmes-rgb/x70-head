@@ -1681,7 +1681,9 @@ void loop() {
   if (online && still && boxBehind && boxMayUpdate && !otaTrial && boxNudges < 3 && (lastJoyNudge == 0 || now - lastJoyNudge > 300000UL)) {
     lastJoyNudge = now; boxNudges++;
     ev("joystick box on build %d: told to update itself (%s)", joyBuild, quiet ? "head not in use" : "after Update both");
-    for (int i = 0; i < 3; i++) { tellJoystick("U"); delay(30); }
+    // Once (it goes straight to the box and to everyone): a box up to build 66 starts four more tries for every
+    // copy of the order when its download fails. An order that is lost is given again in 5 minutes.
+    tellJoystick("U");
   }
   // The picture width the sticks work in, kept for when OBS is not running: saved each time the tracker's changes (by
   // more than 3 %), never while the head moves, at most once a minute.
