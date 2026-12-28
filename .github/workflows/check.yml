@@ -35,6 +35,7 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/joystick_feel_test.cpp -o joystick_feel_test
           ./joystick_feel_test x70_head/x70_head.ino
+          bash tests/second_line_test.sh
       - name: Compile head
         run: arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs --warnings default x70_head
       - name: Compile joystick box
